@@ -1,5 +1,6 @@
 from django.shortcuts import render, redirect
 from django.contrib import messages
+from django.conf import settings
 import logging
 from .forms import ImportGranteeXMLForm
 from .models import Radio, Brand, IgnoredGrantee
@@ -12,7 +13,7 @@ import re
 import json
 import base64
 
-RESULTS_XML = os.path.join('data', 'results.xml')
+RESULTS_XML = os.path.join(settings.BASE_DIR, 'data', 'results.xml')
 logger = logging.getLogger(__name__)
 
 # Known two-way radio frequency bands (MHz).  Used as a fallback when
@@ -228,7 +229,13 @@ def import_grantee_radios(request):
                 brand = data['brand']
                 model = data['model']
                 g_code = data['grantee_code']
-                fcc_id = f"{g_code}{model}" if '-' not in model else f"{g_code}-{model}"
+                fcc_id = data.get('fcc_id', '').strip()
+                if not fcc_id:
+                    fcc_id = (
+                        f"{g_code}{model}"
+                        if '-' not in model
+                        else f"{g_code}-{model}"
+                    )
 
                 validation = validate_fcc_brand_assignment(fcc_id, brand)
                 if validation.get('status') == 'white_label_possible':
@@ -302,24 +309,31 @@ def import_grantee_radios(request):
                     if created:
                         created_count += 1
                         logger.info(
-                            "FCC ingest create source=xml_import actor=%s radio_id=%s brand=%s model=%s fcc_id=%s validation_status=%s overwrite=%s",
+                            "XML import [NEW] source=authorization_xml actor=%s "
+                            "radio_id=%s brand=%s model=%s fcc_id=%s "
+                            "grantee_id=%s validation_status=%s overwrite=%s",
                             _actor_label(request),
                             radio_obj.id,
                             resolved_brand,
                             model,
                             fcc_id,
+                            g_code,
                             validation.get('status', ''),
                             overwrite,
                         )
                     else:
                         updated_count += 1
                         logger.info(
-                            "FCC ingest update source=xml_import actor=%s radio_id=%s brand=%s model=%s fcc_id=%s validation_status=%s overwrite=%s",
+                            "XML import [DUPLICATE_UPDATED] "
+                            "source=authorization_xml actor=%s radio_id=%s "
+                            "brand=%s model=%s fcc_id=%s grantee_id=%s "
+                            "validation_status=%s overwrite=%s",
                             _actor_label(request),
                             radio_obj.id,
                             resolved_brand,
                             model,
                             fcc_id,
+                            g_code,
                             validation.get('status', ''),
                             overwrite,
                         )
@@ -328,23 +342,30 @@ def import_grantee_radios(request):
                         created_radio = Radio.objects.create(brand=resolved_brand, model=model, fcc_id=fcc_id)
                         created_count += 1
                         logger.info(
-                            "FCC ingest create source=xml_import actor=%s radio_id=%s brand=%s model=%s fcc_id=%s validation_status=%s overwrite=%s",
+                            "XML import [NEW] source=authorization_xml actor=%s "
+                            "radio_id=%s brand=%s model=%s fcc_id=%s "
+                            "grantee_id=%s validation_status=%s overwrite=%s",
                             _actor_label(request),
                             created_radio.id,
                             resolved_brand,
                             model,
                             fcc_id,
+                            g_code,
                             validation.get('status', ''),
                             overwrite,
                         )
                     else:
                         skipped_count += 1
                         logger.info(
-                            "FCC ingest skip source=xml_import actor=%s brand=%s model=%s fcc_id=%s reason=exists validation_status=%s overwrite=%s",
+                            "XML import [DUPLICATE_SKIPPED] "
+                            "source=authorization_xml actor=%s brand=%s "
+                            "model=%s fcc_id=%s grantee_id=%s reason=exists "
+                            "validation_status=%s overwrite=%s",
                             _actor_label(request),
                             resolved_brand,
                             model,
                             fcc_id,
+                            g_code,
                             validation.get('status', ''),
                             overwrite,
                         )
@@ -400,17 +421,43 @@ def import_grantee_radios(request):
                 return render(request, 'radios/import_grantee_radios.html', {'form': form})
             
             # Load grantee code -> name map
-            grantee_map = load_grantee_map(RESULTS_XML)
+            try:
+                grantee_map = load_grantee_map(RESULTS_XML)
+            except (OSError, ET.ParseError) as e:
+                logger.exception(
+                    "Grantee registry unavailable actor=%s path=%s",
+                    _actor_label(request),
+                    RESULTS_XML,
+                )
+                messages.error(
+                    request,
+                    "The FCC grantee registry is unavailable. "
+                    "Please rebuild the application image or restore "
+                    f"the file at {RESULTS_XML}. ({e})",
+                )
+                return render(
+                    request,
+                    'radios/import_grantee_radios.html',
+                    {'form': form},
+                )
             
             # Aggregate all rows by (brand, model), also capture country from first row
             radio_data = {}
             grantee_country = ''
+            new_row_count = 0
+            duplicate_row_count = 0
             for row in root.findall('Row'):
                 fcc_id = row.findtext('fcc_id', '').strip()
                 if not fcc_id:
                     continue
                 grantee_code, model = parse_fcc_id(fcc_id, grantee_map)
                 if not grantee_code or not model:
+                    logger.warning(
+                        "XML import [UNKNOWN_GRANTEE] "
+                        "source=authorization_xml actor=%s fcc_id=%s",
+                        _actor_label(request),
+                        fcc_id,
+                    )
                     continue
                 brand_name = grantee_map.get(grantee_code, grantee_code)
                 # Capture country from first valid row
@@ -418,9 +465,11 @@ def import_grantee_radios(request):
                     grantee_country = row.findtext('country', '').strip()
                 key = (brand_name, grantee_code, model)
                 if key not in radio_data:
+                    new_row_count += 1
                     radio_data[key] = {
                         'brand': brand_name,
                         'grantee_code': grantee_code,
+                        'fcc_id': fcc_id,
                         'model': model,
                         'country': grantee_country,
                         # FCC technical fields for classifier
@@ -441,10 +490,38 @@ def import_grantee_radios(request):
                             'emission_designator', '',
                         ).strip(),
                     }
+                    logger.info(
+                        "XML import [NEW_IN_UPLOAD] source=authorization_xml "
+                        "actor=%s fcc_id=%s grantee_id=%s brand=%s model=%s",
+                        _actor_label(request),
+                        fcc_id,
+                        grantee_code,
+                        brand_name,
+                        model,
+                    )
+                else:
+                    duplicate_row_count += 1
+                    logger.info(
+                        "XML import [DUPLICATE_IN_UPLOAD] "
+                        "source=authorization_xml actor=%s fcc_id=%s "
+                        "grantee_id=%s brand=%s model=%s",
+                        _actor_label(request),
+                        fcc_id,
+                        grantee_code,
+                        brand_name,
+                        model,
+                    )
             
             # Show preview with radio data stored as base64-encoded JSON for confirmation
             preview = list(radio_data.values())
-            logger.info("XML preview generated actor=%s records=%s", _actor_label(request), len(preview))
+            logger.info(
+                "XML preview generated actor=%s records=%s new=%s "
+                "duplicates=%s",
+                _actor_label(request),
+                len(preview),
+                new_row_count,
+                duplicate_row_count,
+            )
             radio_data_json = json.dumps(preview)
             radio_data_b64 = base64.b64encode(radio_data_json.encode('utf-8')).decode('ascii')
             return render(request, 'radios/import_grantee_radios.html', {

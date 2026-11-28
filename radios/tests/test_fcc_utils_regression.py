@@ -634,3 +634,52 @@ class KeyFobSyncSkipTest(TestCase):
         self.assertEqual(updated, 0)
         self.assertFalse(Radio.objects.filter(fcc_id__iexact='2AOKM-TOY-V1').exists())
         self.assertTrue(any('no FCC metadata' in message for message in messages))
+
+    def test_sync_logs_new_and_duplicate_with_grantee_id(self):
+        primary = self._primary_response(
+            '2AOKM-TEST1',
+            'Original Equipment',
+            grantee='Test Radio LLC',
+        )
+        meta = {
+            'record_count': 1,
+            'text_blob': 'portable transceiver',
+            'rule_parts': ['95E'],
+            'application_id': 'abc123',
+            'original_equipment_rows': [],
+            'oet_documents': [],
+            'original_fcc_id_from_tcb': '',
+        }
+        patches = (
+            patch('radios.fcc_utils._fcc_request_with_retry', return_value=primary),
+            patch('radios.fcc_utils.fetch_fcc_secondary_metadata', return_value=meta),
+            patch(
+                'radios.fcc_utils.validate_fcc_brand_assignment',
+                return_value={
+                    'status': 'valid',
+                    'resolved_brand_name': 'Test Radio LLC',
+                },
+            ),
+            patch(
+                'radios.fcc_utils._classify_fcc_device',
+                return_value=(True, ['VHF']),
+            ),
+            patch('radios.fcc_utils._attach_test_reports_to_radio', return_value=0),
+            patch('radios.fcc_utils._sync_oet_documents_for_radio', return_value=0),
+            patch('radios.fcc_utils._sync_radio_certifications'),
+            patch('radios.fcc_utils._detect_and_scrape_amateur_radio'),
+        )
+        with patches[0], patches[1], patches[2], patches[3], \
+             patches[4], patches[5], patches[6], patches[7], \
+             self.assertLogs('radios.fcc_utils', level='INFO') as logs:
+            added, updated, _messages = fetch_and_sync_fcc_id(
+                '2AOKM-TEST1',
+            )
+            fetch_and_sync_fcc_id('2AOKM-TEST1')
+
+        self.assertEqual((added, updated), (1, 0))
+        output = '\n'.join(logs.output)
+        self.assertIn('FCC sync [NEW]', output)
+        self.assertIn('FCC sync [DUPLICATE_UNCHANGED]', output)
+        self.assertIn('fcc_id=2AOKM-TEST1', output)
+        self.assertIn('grantee_id=2AOKM', output)

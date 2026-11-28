@@ -38,6 +38,10 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 # Application source.
 COPY . .
 
+# The maintenance-page XML importer needs the FCC grantee registry at runtime.
+RUN mkdir -p /app/data
+COPY data/results.xml /app/data/results.xml
+
 # Compile Tailwind CSS (uses the bundled pytailwindcss binary - no Node required)
 # and collect static assets into STATIC_ROOT for whitenoise to serve.
 RUN python manage.py tailwind build \

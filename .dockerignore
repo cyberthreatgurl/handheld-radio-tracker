@@ -21,7 +21,8 @@ venv/
 # Data, uploads & logs (mounted as volumes at runtime)
 artifacts/
 logs/
-data/
+data/*
+!data/results.xml
 debug/
 media/
 db.sqlite3

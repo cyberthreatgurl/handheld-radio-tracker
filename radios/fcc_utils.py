@@ -5607,10 +5607,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                         if ex_mod and (last_modified is None or ex_mod > last_modified):
                             last_modified = ex_mod
                     logger.info(
-                        "FCC ingest skipped stale lookups source=fcc_api query=%s "
-                        "fcc_id=%s stale_count=%s latest_record_modified=%s",
+                        "FCC sync [DUPLICATE_SKIPPED] source=fcc_api query=%s "
+                        "fcc_id=%s grantee_id=%s reason=stale_lookups "
+                        "stale_count=%s latest_record_modified=%s",
                         fcc_id_query,
                         fcc_id,
+                        grantee_code,
                         stale_count,
                         last_modified.isoformat() if last_modified else '',
                     )
@@ -5639,10 +5641,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             skipped_stale += stale_count
             if stale_count:
                 logger.info(
-                    "FCC ingest skipped stale lookups (full-history OET backfill) "
-                    "source=fcc_api query=%s fcc_id=%s stale_count=%s",
+                    "FCC sync [DUPLICATE_SKIPPED] source=fcc_api query=%s "
+                    "fcc_id=%s grantee_id=%s "
+                    "reason=stale_full_history_oet_backfill stale_count=%s",
                     fcc_id_query,
                     fcc_id,
+                    grantee_code,
                     stale_count,
                 )
             continue
@@ -5954,12 +5958,16 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     _stamp_lookup_timestamp(radio, lookup_started_at)
                     skipped_stale += 1
                     logger.info(
-                        "FCC ingest skipped stale lookup source=fcc_api query=%s radio_id=%s brand=%s model=%s fcc_id=%s record_last_modified=%s last_lookup_at=%s",
+                        "FCC sync [DUPLICATE_SKIPPED] source=fcc_api query=%s "
+                        "radio_id=%s brand=%s model=%s fcc_id=%s grantee_id=%s "
+                        "reason=stale_lookup record_last_modified=%s "
+                        "last_lookup_at=%s",
                         fcc_id_query,
                         radio.id,
                         radio.brand,
                         radio.model,
                         fcc_id,
+                        grantee_code,
                         rec_modified.isoformat() if rec_modified else '',
                         radio.last_fccid_lookup_at.isoformat() if radio.last_fccid_lookup_at else '',
                     )
@@ -6019,12 +6027,14 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     count_updated += 1
                     logger.info(
                         (
-                            'FCC ingest update source=fcc_api query=%s action=update_by_fcc_id'
-                            ' radio_id=%s brand=%s model=%s fcc_id=%s validation_status=%s'
+                            'FCC sync [DUPLICATE_UPDATED] source=fcc_api query=%s'
+                            ' action=update_by_fcc_id radio_id=%s brand=%s model=%s'
+                            ' fcc_id=%s grantee_id=%s validation_status=%s'
                             ' grant_date=%s is_whitelabel=%s'
                             ' allowlist_terms=%s',
                             fcc_id_query, radio.id, radio.brand, radio.model,
-                            fcc_id, validation.get('status', ''),
+                            fcc_id, grantee_code,
+                            validation.get('status', ''),
                             radio.grant_date, radio.is_a_whitelabel,
                             radio.allowlist_terms,
                         )
@@ -6037,6 +6047,18 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                                 (radio.allowlist_terms or []) + stored_terms,
                             )),
                         )
+                    logger.info(
+                        "FCC sync [DUPLICATE_UNCHANGED] source=fcc_api "
+                        "query=%s radio_id=%s brand=%s model=%s fcc_id=%s "
+                        "grantee_id=%s validation_status=%s",
+                        fcc_id_query,
+                        radio.id,
+                        radio.brand,
+                        radio.model,
+                        fcc_id,
+                        grantee_code,
+                        validation.get('status', ''),
+                    )
                 attached_reports += _attach_test_reports_to_radio(radio, fcc_id, sec_metadata, force_reload=force_reload)
                 synced_oet_docs += _sync_oet_documents_for_radio(radio, fcc_id, sec_metadata, force_reload=force_reload)
                 # Sync RadioCertification records with per-grant detail
@@ -6058,12 +6080,16 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     _stamp_lookup_timestamp(existing_radio, lookup_started_at)
                     skipped_stale += 1
                     logger.info(
-                        "FCC ingest skipped stale lookup source=fcc_api query=%s radio_id=%s brand=%s model=%s fcc_id=%s record_last_modified=%s last_lookup_at=%s",
+                        "FCC sync [DUPLICATE_SKIPPED] source=fcc_api query=%s "
+                        "radio_id=%s brand=%s model=%s fcc_id=%s grantee_id=%s "
+                        "reason=stale_lookup record_last_modified=%s "
+                        "last_lookup_at=%s",
                         fcc_id_query,
                         existing_radio.id,
                         existing_radio.brand,
                         existing_radio.model,
                         fcc_id,
+                        grantee_code,
                         rec_modified.isoformat() if rec_modified else '',
                         existing_radio.last_fccid_lookup_at.isoformat() if existing_radio.last_fccid_lookup_at else '',
                     )
@@ -6122,11 +6148,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                 existing_radio.save()
                 count_updated += 1
                 logger.info(
-                    "FCC ingest update source=fcc_api query=%s action=update_by_brand_model"
-                    " radio_id=%s brand=%s model=%s fcc_id=%s validation=%s"
+                    "FCC sync [DUPLICATE_UPDATED] source=fcc_api query=%s "
+                    "action=update_by_brand_model radio_id=%s brand=%s "
+                    "model=%s fcc_id=%s grantee_id=%s validation=%s"
                     " grant_date=%s",
                     fcc_id_query, existing_radio.id, brand_val, product_code,
-                    fcc_id, validation.get('status', ''),
+                    fcc_id, grantee_code, validation.get('status', ''),
                     existing_radio.grant_date,
                 )
                 attached_reports += _attach_test_reports_to_radio(existing_radio, fcc_id, sec_metadata, force_reload=force_reload)
@@ -6159,11 +6186,11 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                 count_added += 1
                 logger.info(
                     (
-                        'FCC ingest create source=fcc_api query=%s action=create'
-                        ' radio_id=%s brand=%s model=%s fcc_id=%s validation_status=%s'
-                        ' inferred_grantee=%s grant_date=%s',
+                        'FCC sync [NEW] source=fcc_api query=%s action=create'
+                        ' radio_id=%s brand=%s model=%s fcc_id=%s grantee_id=%s'
+                        ' validation_status=%s inferred_grantee=%s grant_date=%s',
                         fcc_id_query, created_radio.id, brand_val, product_code,
-                        fcc_id, validation.get('status', ''),
+                        fcc_id, grantee_code, validation.get('status', ''),
                         validation.get('inferred_grantee_code', ''),
                         created_radio.grant_date,
                     )
