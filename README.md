@@ -167,12 +167,16 @@ MANUALS_DIR=artifacts/manuals
 FCC_TEST_REPORTS_DIR=artifacts/test_reports
 FCC_RADIO_ALLOWLIST_TERMS=TRANSCEIVER,TRANSMITTER,FRS,GMRS,AMATEUR,RECEIVER,MURS,ORIGINAL EQUIPMENT
 FCC_MODULE_ONLY_GRANTEE_CODES=XMR
+FCC_IMPORT_IGNORE_MARINE_AIS=0
+FCC_IMPORT_IGNORE_TEST_GRANTEES=1
 FCC_PLAYWRIGHT_HEADLESS=0
 ```
 
 Notes:
 
 - `FCC_RADIO_ALLOWLIST_TERMS` controls which FCC records are treated as relevant radio equipment.
+- `FCC_IMPORT_IGNORE_MARINE_AIS` optionally filters grants contained entirely within the marine AIS range `156.0-162.05 MHz`; it defaults to `0`.
+- `FCC_IMPORT_IGNORE_TEST_GRANTEES` filters FCC laboratory test-grantee records; it defaults to `1`. Set to `0` when explicitly reviewing test grants.
 - `FCC_MODULE_ONLY_GRANTEE_CODES` — comma-separated grantee codes for RF module makers (cellular, GNSS, Bluetooth, Wi-Fi) that never ship complete two-way radios; default `XMR` (Quectel Wireless Solutions). Set to an empty string to disable the code-level list (the `IgnoredGrantee` admin list still applies).
 - `FCC_PLAYWRIGHT_HEADLESS` — the Playwright browser runs **headless by default** (no visible window). Set to `0` / `false` / `no` to show the browser during FCC OET fetches, which is useful for debugging timeout or form-submission failures.
 
@@ -361,6 +365,16 @@ python manage.py sync_fcc --fcc-id XH8
 `python manage.py sync_fcc --all-grantees --full-history`
 
 - Re-run all known grantees without date filtering.
+
+Frequency filtering applies to every FCC ID before database or document
+enrichment work. Add `--dry-run` to report keep/skip and new/duplicate outcomes
+without database writes, or `--bypass-frequency-filter` for an explicitly
+reviewed manual exception.
+
+The maintenance-page authorization XML importer uses the same deterministic
+frequency classifier and groups all grant rows belonging to an FCC ID before
+deciding whether to import it. A mixed grant containing ignored rows plus at
+least one amateur, GMRS/FRS, MURS, CB, or business/LMR range is retained.
 
 `python manage.py audit_oet_sync`
 

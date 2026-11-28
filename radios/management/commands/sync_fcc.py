@@ -60,14 +60,29 @@ class Command(BaseCommand):
                 'Example: --ignore-grantees=ICOM,MOTOROLA,YAESU'
             ),
         )
+        parser.add_argument(
+            '--bypass-frequency-filter',
+            action='store_true',
+            help='Explicitly import records rejected by the frequency filter.',
+        )
+        parser.add_argument(
+            '--dry-run',
+            action='store_true',
+            help='Classify records and report outcomes without database writes.',
+        )
 
     def handle(self, *args, **options):
-        import os
         os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
         single_id = options['fcc_id']
         all_existing = options['all_existing']
         all_grantees = options['all_grantees']
         full_history = options['full_history']
+        bypass_filter = options['bypass_frequency_filter']
+        dry_run = options['dry_run']
+        if bypass_filter:
+            os.environ['FCC_IMPORT_BYPASS_FILTER'] = '1'
+        if dry_run:
+            os.environ['FCC_IMPORT_DRY_RUN'] = '1'
 
         if single_id:
             self.stdout.write(f"Fetching updates for FCC ID: {single_id}")
@@ -174,15 +189,19 @@ class Command(BaseCommand):
                 time.sleep(0.5)
 
             # Persist the new baseline so future incremental runs stay fast.
-            sync_state.last_grantee_sync_at = end_date
-            sync_state.save(update_fields=['last_grantee_sync_at'])
+            if not dry_run:
+                sync_state.last_grantee_sync_at = end_date
+                sync_state.save(update_fields=['last_grantee_sync_at'])
 
-            self.stdout.write(
-                self.style.SUCCESS(
-                    f"Done. Added {total_added}, updated {total_updated} records. "
-                    f"Next run will start from {end_date.strftime('%Y-%m-%d %H:%M UTC')}."
+            summary = f"Done. Added {total_added}, updated {total_updated} records. "
+            if dry_run:
+                summary += "Dry run: sync state was not advanced."
+            else:
+                summary += (
+                    "Next run will start from "
+                    f"{end_date.strftime('%Y-%m-%d %H:%M UTC')}."
                 )
-            )
+            self.stdout.write(self.style.SUCCESS(summary))
 
         else:
             self.stdout.write(self.style.ERROR(

@@ -646,7 +646,10 @@ class KeyFobSyncSkipTest(TestCase):
             'text_blob': 'portable transceiver',
             'rule_parts': ['95E'],
             'application_id': 'abc123',
-            'original_equipment_rows': [],
+            'original_equipment_rows': [{
+                'lower_freq_mhz': '462.56',
+                'upper_freq_mhz': '462.71',
+            }],
             'oet_documents': [],
             'original_fcc_id_from_tcb': '',
         }
@@ -660,17 +663,13 @@ class KeyFobSyncSkipTest(TestCase):
                     'resolved_brand_name': 'Test Radio LLC',
                 },
             ),
-            patch(
-                'radios.fcc_utils._classify_fcc_device',
-                return_value=(True, ['VHF']),
-            ),
             patch('radios.fcc_utils._attach_test_reports_to_radio', return_value=0),
             patch('radios.fcc_utils._sync_oet_documents_for_radio', return_value=0),
             patch('radios.fcc_utils._sync_radio_certifications'),
             patch('radios.fcc_utils._detect_and_scrape_amateur_radio'),
         )
         with patches[0], patches[1], patches[2], patches[3], \
-             patches[4], patches[5], patches[6], patches[7], \
+             patches[4], patches[5], patches[6], \
              self.assertLogs('radios.fcc_utils', level='INFO') as logs:
             added, updated, _messages = fetch_and_sync_fcc_id(
                 '2AOKM-TEST1',
@@ -683,3 +682,72 @@ class KeyFobSyncSkipTest(TestCase):
         self.assertIn('FCC sync [DUPLICATE_UNCHANGED]', output)
         self.assertIn('fcc_id=2AOKM-TEST1', output)
         self.assertIn('grantee_id=2AOKM', output)
+
+    def test_frequency_filter_skips_non_target_fcc_id_without_writes(self):
+        primary = self._primary_response(
+            '2AOKM-WIFI',
+            'Original Equipment',
+        )
+        meta = {
+            'record_count': 1,
+            'text_blob': 'wireless LAN device',
+            'rule_parts': ['15C'],
+            'application_id': 'abc123',
+            'original_equipment_rows': [{
+                'lower_freq_mhz': '2402',
+                'upper_freq_mhz': '2480',
+            }],
+            'oet_documents': [],
+            'original_fcc_id_from_tcb': '',
+        }
+        with patch(
+            'radios.fcc_utils._fcc_request_with_retry',
+            return_value=primary,
+        ), patch(
+            'radios.fcc_utils.fetch_fcc_secondary_metadata',
+            return_value=meta,
+        ), self.assertLogs('radios.fcc_utils', level='INFO') as logs:
+            added, updated, messages = fetch_and_sync_fcc_id('2AOKM-WIFI')
+
+        self.assertEqual((added, updated), (0, 0))
+        self.assertFalse(Radio.objects.filter(fcc_id='2AOKM-WIFI').exists())
+        output = '\n'.join(logs.output)
+        self.assertIn('[FILTER_SKIPPED]', output)
+        self.assertIn('IGNORE_GHZ', output)
+        self.assertTrue(
+            any('frequency filter' in message for message in messages),
+        )
+
+    def test_frequency_filter_bypass_and_dry_run_are_explicit(self):
+        primary = self._primary_response(
+            '2AOKM-WIFI',
+            'Original Equipment',
+        )
+        meta = {
+            'record_count': 1,
+            'text_blob': '',
+            'rule_parts': [],
+            'application_id': 'abc123',
+            'original_equipment_rows': [{
+                'lower_freq_mhz': '2402',
+                'upper_freq_mhz': '2480',
+            }],
+            'oet_documents': [],
+            'original_fcc_id_from_tcb': '',
+        }
+        with patch.dict(
+            'os.environ',
+            {
+                'FCC_IMPORT_BYPASS_FILTER': '1',
+                'FCC_IMPORT_DRY_RUN': '1',
+            },
+        ), patch(
+            'radios.fcc_utils._fcc_request_with_retry',
+            return_value=primary,
+        ), patch(
+            'radios.fcc_utils.fetch_fcc_secondary_metadata',
+            return_value=meta,
+        ):
+            fetch_and_sync_fcc_id('2AOKM-WIFI')
+
+        self.assertFalse(Radio.objects.filter(fcc_id='2AOKM-WIFI').exists())

@@ -1,96 +1,38 @@
 from django.shortcuts import render, redirect
 from django.contrib import messages
 from django.conf import settings
+from django.core import signing
 import logging
+from collections import Counter
 from .forms import ImportGranteeXMLForm
-from .models import Radio, Brand, IgnoredGrantee
+from .models import Radio, IgnoredGrantee
 from .fcc_validation import validate_fcc_brand_assignment
-from .fcc_utils import _classify_fcc_device
+from .fcc_utils import (
+    _detect_noaa_and_bluetooth,
+    _ensure_grantee_brand_and_manufacturer,
+    _extract_original_equipment_summary,
+    _sanitize_fcc_xml,
+    _sync_radio_certifications,
+)
+from .fcc_id_utils import (
+    split_fcc_id,
+)
+from .fcc_import_filter import (
+    classify_fcc_frequency_rows,
+    frequency_filter_options_from_values,
+)
+from .fcc_import_service import (
+    build_authorization_candidates,
+    find_radio_import_matches,
+    mark_database_duplicate_outcomes,
+)
 from .accounts_decorators import staff_required
 import xml.etree.ElementTree as ET
 import os
-import re
-import json
-import base64
 
 RESULTS_XML = os.path.join(settings.BASE_DIR, 'data', 'results.xml')
 logger = logging.getLogger(__name__)
-
-# Known two-way radio frequency bands (MHz).  Used as a fallback when
-# the XML export lacks rule_parts and emission_designator fields.
-_RADIO_FREQ_BANDS = [
-    (26.0, 28.0),       # HF CB
-    (118.0, 137.0),     # Aviation VHF
-    (136.0, 174.0),     # VHF LMR / Marine / MURS
-    (400.0, 520.0),     # UHF LMR / GMRS / FRS
-    (700.0, 800.0),     # LTE / PoC radios
-    (806.0, 941.0),     # 800/900 MHz LMR
-    (902.0, 928.0),     # 900 MHz ISM / LoRa
-]
-
-# Keywords that indicate a non-radio device operating in radio-frequency
-# bands — wireless microphones (Part 74H), in-ear monitors (Part 74H),
-# audio transmitters, etc.  Matched case-insensitively against applicant
-# name, brand name, and application purpose text from the XML row.
-_NON_RADIO_DEVICE_KEYWORDS = [
-    'WIRELESS MICROPHONE', 'WIRELESS MIC',
-    'HANDHELD MICROPHONE', 'HANDHELD MIC',
-    'BODY-PACK', 'BODYPACK', 'BODY PACK',
-    'IN-EAR MONITOR', 'IN EAR MONITOR', 'IEM',
-    'AUDIO TRANSMITTER', 'AUDIO RECEIVER',
-    'INTERCOM BELTPACK', 'INTERCOM HEADSET',
-    'WIRELESS AUDIO', 'WIRELESS GUITAR',
-    'STUDIO MONITOR', 'MONITORING SYSTEM',
-    'PROFESSIONAL MICROPHONE', 'PROFESSIONAL AUDIO',
-    'WIRELESS TOUR GUIDE', 'TOUR GUIDE SYSTEM',
-    'ASSISTIVE LISTENING', 'HEARING ASSISTANCE',
-    'SIMULTANEOUS INTERPRETATION',
-    'CONFERENCE MICROPHONE', 'CONFERENCE SYSTEM',
-    'UHF MICROPHONE', 'VHF MICROPHONE',
-    'WIRELESS EARPHONE', 'WIRELESS HEADPHONE',
-    'STAGE MONITOR', 'WIRELESS STAGE',
-    'LECTERN MICROPHONE', 'GOOSENECK MICROPHONE',
-    'LAVALIER MICROPHONE', 'LAVALIER MIC',
-]
-
-
-def _is_likely_non_radio_device(data):
-    """Return True if the XML row describes a non-radio audio device.
-
-    Wireless microphones (Part 74H), IEMs, and similar audio gear
-    operate in UHF bands that overlap with two-way radio spectrum.
-    Without rule_parts data in the XML, we identify these by
-    manufacturer names, brand names, and application purpose text
-    that contain audio/microphone keywords.
-    """
-    text_parts = [
-        (data.get('applicant_name', '') or '').upper(),
-        (data.get('brand', '') or '').upper(),
-        (data.get('application_purpose', '') or '').upper(),
-    ]
-    combined = ' | '.join(text_parts)
-    for keyword in _NON_RADIO_DEVICE_KEYWORDS:
-        if keyword in combined:
-            return True
-    return False
-
-
-def _is_radio_frequency_range(lower_str, upper_str):
-    """Return True if the frequency range overlaps known radio bands."""
-    try:
-        lower = float(lower_str or 0)
-        upper = float(upper_str or 0)
-    except (ValueError, TypeError):
-        return False
-    if lower <= 0 or upper <= 0:
-        return False
-    if lower > upper:
-        lower, upper = upper, lower
-    for band_low, band_high in _RADIO_FREQ_BANDS:
-        if lower <= band_high and upper >= band_low:
-            return True
-    return False
-
+_IMPORT_TOKEN_SALT = 'radios.authorization-xml-import'
 
 def _actor_label(request):
     user = getattr(request, 'user', None)
@@ -104,15 +46,12 @@ def sanitize_xml_content(content):
     Sanitize XML content to fix common issues like unescaped ampersands.
     FCC XML files often have '&' instead of '&amp;' in company names.
     """
-    # Replace unescaped & with &amp; (but not already-escaped entities like &amp; &lt; &gt; &quot; &apos;)
-    # This regex finds & not followed by amp; lt; gt; quot; apos; or #
-    content = re.sub(r'&(?!(amp|lt|gt|quot|apos|#)\b)', '&amp;', content)
-    return content
+    return _sanitize_fcc_xml(content)
 
 
 def load_grantee_map(results_xml):
-    tree = ET.parse(results_xml)
-    root = tree.getroot()
+    with open(results_xml, 'r', encoding='iso-8859-1') as registry_file:
+        root = ET.fromstring(sanitize_xml_content(registry_file.read()))
     grantee_map = {}
     for row in root.findall('Row'):
         code = row.findtext('grantee_code', '').strip()
@@ -122,37 +61,42 @@ def load_grantee_map(results_xml):
     return grantee_map
 
 
-def parse_fcc_id(fcc_id, grantee_map):
-    fcc_id = fcc_id.strip()
-    grantee_code = None
-    for code in sorted(grantee_map.keys(), key=len, reverse=True):
-        if fcc_id.startswith(code):
-            grantee_code = code
-            break
-    if not grantee_code:
-        return None, fcc_id
-    # Remove grantee code prefix, and if next char is a dash, remove it too
-    model = fcc_id[len(grantee_code):].lstrip('-').strip()
-    return grantee_code, model
+def _secondary_metadata_from_import_data(data):
+    rows = data.get('frequency_rows') or []
+    if not rows:
+        lower = (data.get('lower_freq_mhz') or '').strip()
+        upper = (data.get('upper_freq_mhz') or '').strip()
+        if lower or upper:
+            rows = [{
+                'grant_date': data.get('grant_date', ''),
+                'lower_freq_mhz': lower,
+                'upper_freq_mhz': upper,
+                'power_output': data.get('power_output', ''),
+                'emission_designator': data.get(
+                    'emission_designator', '',
+                ),
+            }]
+    return {
+        'text_blob': data.get('text_blob', ''),
+        'rule_parts': data.get('rule_parts', []),
+        'original_equipment_rows': list(rows),
+    }
 
 
-def freq_range_to_band(lower, upper):
-    try:
-        l = float(lower)
-        u = float(upper)
-    except Exception:
-        return set()
-    bands = set()
-    # HF: 0-30 MHz
-    if l < 30 or u <= 30 or (l <= 30 <= u):
-        bands.add("HF")
-    # VHF: 30-300 MHz
-    if (l < 300 and u > 30) or (l <= 300 <= u) or (l >= 30 and u <= 300):
-        bands.add("VHF")
-    # UHF: 300-1000 MHz
-    if (l < 1000 and u > 300) or (l <= 1000 <= u) or (l >= 300 and u <= 1000):
-        bands.add("UHF")
-    return bands
+def _frequency_decision(data, bypass_filter=False):
+    metadata = _secondary_metadata_from_import_data(data)
+    return classify_fcc_frequency_rows(
+        data.get('fcc_id', ''),
+        metadata['original_equipment_rows'],
+        applicant_name=data.get('applicant_name', ''),
+        options=frequency_filter_options_from_values(
+            os.environ,
+            bypass_filter=bypass_filter,
+        ),
+    )
+
+
+_build_authorization_candidates = build_authorization_candidates
 
 
 @staff_required
@@ -160,13 +104,24 @@ def import_grantee_radios(request):
     if request.method == 'POST':
         logger.info("User action xml_import submit actor=%s", _actor_label(request))
         # Check if this is confirmation of a preview (radio_data passed via hidden field)
-        if 'confirm_import' in request.POST and 'radio_data_b64' in request.POST:
-            radio_data_b64 = request.POST.get('radio_data_b64', '')
+        if (
+            'confirm_import' in request.POST
+            and 'radio_data_token' in request.POST
+        ):
+            radio_data_token = request.POST.get('radio_data_token', '')
             overwrite = request.POST.get('overwrite_records') == 'on'
+            bypass_filter = request.POST.get('bypass_filter') == 'on'
+            dry_run = request.POST.get('dry_run') == 'on'
             try:
-                radio_data_json = base64.b64decode(radio_data_b64).decode('utf-8')
-                radio_list = json.loads(radio_data_json)
-            except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
+                radio_list = signing.loads(
+                    radio_data_token,
+                    salt=_IMPORT_TOKEN_SALT,
+                    max_age=86400,
+                )
+            except (
+                ValueError,
+                signing.BadSignature,
+            ) as e:
                 logger.exception("XML import confirmation decode error actor=%s", _actor_label(request))
                 messages.error(request, f"Invalid import data. Please try again. ({e})")
                 return redirect('import_grantee_radios')
@@ -174,61 +129,27 @@ def import_grantee_radios(request):
             created_count = 0
             updated_count = 0
             skipped_count = 0
+            filter_skip_reasons = Counter()
             total_records = len(radio_list)
             
             # Get grantee info from first record
             grantee_code = radio_list[0]['grantee_code'] if radio_list else ''
             grantee_name = radio_list[0]['brand'] if radio_list else ''
-            grantee_country = radio_list[0].get('country', '') if radio_list else ''
-
-            if grantee_code and IgnoredGrantee.is_ignored(grantee_code):
-                logger.info(
-                    "XML import skipped ignored grantee actor=%s grantee_code=%s grantee_name=%s",
-                    _actor_label(request),
-                    grantee_code,
-                    grantee_name,
-                )
-                messages.warning(
-                    request,
-                    f"Skipped import for grantee {grantee_code} because it is on the ignore list.",
-                )
-                return redirect('import_grantee_radios')
-            
-            # Update or create Brand record for this grantee
-            if grantee_code and grantee_name:
-                try:
-                    brand_obj = Brand.objects.get(grantee_code=grantee_code)
-                    # Grantee code exists. Update country if missing.
-                    if not brand_obj.country and grantee_country:
-                        brand_obj.country = grantee_country
-                        brand_obj.save(update_fields=['country'])
-                except Brand.DoesNotExist:
-                    # Grantee code doesn't exist. Check by name, alias, or full_name.
-                    from django.db.models import Q
-                    brand_obj = Brand.objects.filter(
-                        Q(name__iexact=grantee_name) | 
-                        Q(alias__iexact=grantee_name) | 
-                        Q(full_name__iexact=grantee_name)
-                    ).first()
-                    
-                    if brand_obj:
-                        # Match found. Update grantee code and country if missing.
-                        brand_obj.grantee_code = grantee_code
-                        if not brand_obj.country and grantee_country:
-                            brand_obj.country = grantee_country
-                        brand_obj.save(update_fields=['grantee_code', 'country'])
-                    else:
-                        # Neither exists, create a new one.
-                        Brand.objects.create(
-                            name=grantee_name,
-                            grantee_code=grantee_code,
-                            country=grantee_country
-                        )
-            
             for data in radio_list:
                 brand = data['brand']
                 model = data['model']
                 g_code = data['grantee_code']
+                if IgnoredGrantee.is_ignored(g_code):
+                    skipped_count += 1
+                    logger.info(
+                        "XML import [IGNORED_GRANTEE] "
+                        "source=authorization_xml actor=%s grantee_id=%s "
+                        "grantee_name=%s",
+                        _actor_label(request),
+                        g_code,
+                        brand,
+                    )
+                    continue
                 fcc_id = data.get('fcc_id', '').strip()
                 if not fcc_id:
                     fcc_id = (
@@ -236,6 +157,37 @@ def import_grantee_radios(request):
                         if '-' not in model
                         else f"{g_code}-{model}"
                     )
+                decision = _frequency_decision(data, bypass_filter=bypass_filter)
+                if not decision.should_import:
+                    skipped_count += 1
+                    filter_skip_reasons.update(decision.ignore_reasons)
+                    logger.info(
+                        "XML import [FILTER_SKIPPED] source=authorization_xml "
+                        "actor=%s fcc_id=%s grantee_id=%s brand=%s model=%s "
+                        "ranges=%s ignore_reasons=%s",
+                        _actor_label(request),
+                        fcc_id,
+                        g_code,
+                        brand,
+                        model,
+                        decision.ranges_for_log,
+                        decision.ignore_reasons,
+                    )
+                    continue
+                if dry_run:
+                    logger.info(
+                        "XML import [DRY_RUN] source=authorization_xml "
+                        "actor=%s fcc_id=%s grantee_id=%s brand=%s model=%s "
+                        "matched_categories=%s ranges=%s",
+                        _actor_label(request),
+                        fcc_id,
+                        g_code,
+                        brand,
+                        model,
+                        decision.matched_categories,
+                        decision.ranges_for_log,
+                    )
+                    continue
 
                 validation = validate_fcc_brand_assignment(fcc_id, brand)
                 if validation.get('status') == 'white_label_possible':
@@ -258,126 +210,161 @@ def import_grantee_radios(request):
 
                 resolved_brand = validation.get('resolved_brand_name') or brand
 
-                # ── Classifier check: skip non-radio devices ──
-                # Build secondary metadata from the XML row's frequency data
-                # so the FCC-field-based classifier can check rule parts,
-                # frequency ranges, and emission designators.
-                lower = data.get('lower_freq_mhz', '').strip()
-                upper = data.get('upper_freq_mhz', '').strip()
-                oe_rows = []
-                if lower and upper:
-                    oe_rows.append({
-                        'grant_date': data.get('grant_date', ''),
-                        'lower_freq_mhz': lower,
-                        'upper_freq_mhz': upper,
-                        'power_output': data.get('power_output', ''),
-                        'emission_designator': data.get('emission_designator', ''),
-                    })
-                sec_meta = {
-                    'text_blob': '',
-                    'rule_parts': [],
-                    'original_equipment_rows': oe_rows,
-                }
+                sec_meta = _secondary_metadata_from_import_data(data)
+                sec_meta['rule_parts'] = list(
+                    sec_meta.get('rule_parts', []),
+                )
                 primary = {
                     'FCCId': fcc_id,
                     'grantee': brand,
-                    'applicationPurpose': data.get('application_purpose', ''),
+                    'grantDate': data.get('grant_date', ''),
+                    'applicationPurpose': data.get(
+                        'application_purpose', '',
+                    ),
                 }
-                is_radio, _classifier_tags = _classify_fcc_device(primary, sec_meta)
+                equipment_summary = _extract_original_equipment_summary(
+                    primary,
+                    sec_meta,
+                )
+                noaa_wx, bluetooth = _detect_noaa_and_bluetooth(
+                    equipment_summary,
+                    sec_meta,
+                )
+                import_notes = (
+                    f"FCC Grant Date: {data.get('grant_date', '') or 'N/A'} "
+                    f"| Purpose: "
+                    f"{data.get('application_purpose', '') or 'N/A'}"
+                )
 
-                # Fallback: the XML export format omits rule_parts and
-                # emission_designator, so the FCC-field-based classifier
-                # may reject valid radios.  Check frequency ranges against
-                # known two-way radio bands as a secondary signal.
-                if not is_radio and lower and upper:
-                    is_radio = _is_radio_frequency_range(lower, upper)
+                auth_brand, auth_mfr = _ensure_grantee_brand_and_manufacturer(
+                    g_code,
+                    brand,
+                )
+                if (
+                    auth_brand
+                    and data.get('country')
+                    and not auth_brand.country
+                ):
+                    auth_brand.country = data['country']
+                    auth_brand.save(update_fields=['country'])
 
-                if not is_radio:
+                fcc_matches, existing_radio = find_radio_import_matches(
+                    fcc_id,
+                    resolved_brand,
+                    model,
+                )
+                if existing_radio is None and fcc_matches:
+                    existing_radio = fcc_matches[0]
+
+                if existing_radio is None:
+                    radio_obj = Radio.objects.create(
+                        brand=resolved_brand,
+                        model=model,
+                        fcc_id=fcc_id,
+                        manufacturer=auth_mfr,
+                        notes=import_notes,
+                        grant_date=equipment_summary.get('grant_date'),
+                        freq_bands_tx=equipment_summary.get(
+                            'freq_bands_tx', '',
+                        ),
+                        noaa_wx=noaa_wx,
+                        bluetooth=bluetooth,
+                        allowlist_terms=list(
+                            decision.matched_categories,
+                        ),
+                    )
+                    _sync_radio_certifications(
+                        radio_obj,
+                        fcc_id,
+                        sec_meta,
+                    )
+                    created_count += 1
+                    logger.info(
+                        "XML import [NEW] source=authorization_xml actor=%s "
+                        "radio_id=%s brand=%s model=%s fcc_id=%s "
+                        "grantee_id=%s validation_status=%s overwrite=%s",
+                        _actor_label(request),
+                        radio_obj.id,
+                        resolved_brand,
+                        model,
+                        fcc_id,
+                        g_code,
+                        validation.get('status', ''),
+                        overwrite,
+                    )
+                elif overwrite:
+                    radio_obj = existing_radio
+                    radio_obj.brand = resolved_brand
+                    radio_obj.model = model
+                    radio_obj.fcc_id = fcc_id
+                    radio_obj.manufacturer = auth_mfr
+                    if import_notes not in radio_obj.notes:
+                        radio_obj.notes = (
+                            f"{import_notes}\n{radio_obj.notes}"
+                        ).strip()
+                    if equipment_summary.get('grant_date'):
+                        radio_obj.grant_date = equipment_summary['grant_date']
+                    if equipment_summary.get('freq_bands_tx'):
+                        radio_obj.freq_bands_tx = equipment_summary[
+                            'freq_bands_tx'
+                        ]
+                    radio_obj.noaa_wx = radio_obj.noaa_wx or noaa_wx
+                    radio_obj.bluetooth = radio_obj.bluetooth or bluetooth
+                    radio_obj.allowlist_terms = sorted(set(
+                        (radio_obj.allowlist_terms or [])
+                        + list(decision.matched_categories)
+                    ))
+                    radio_obj.save()
+                    updated_count += 1
+                    _sync_radio_certifications(
+                        radio_obj,
+                        fcc_id,
+                        sec_meta,
+                    )
+                    logger.info(
+                        "XML import [DUPLICATE_UPDATED] "
+                        "source=authorization_xml actor=%s radio_id=%s "
+                        "brand=%s model=%s fcc_id=%s grantee_id=%s "
+                        "validation_status=%s overwrite=%s",
+                        _actor_label(request),
+                        radio_obj.id,
+                        resolved_brand,
+                        model,
+                        fcc_id,
+                        g_code,
+                        validation.get('status', ''),
+                        overwrite,
+                    )
+                else:
                     skipped_count += 1
                     logger.info(
-                        "XML import classifier rejected non-radio "
-                        "fcc_id=%s brand=%s model=%s",
-                        fcc_id, brand, model,
+                        "XML import [DUPLICATE_SKIPPED] "
+                        "source=authorization_xml actor=%s radio_id=%s "
+                        "brand=%s model=%s fcc_id=%s grantee_id=%s "
+                        "reason=exists validation_status=%s overwrite=%s",
+                        _actor_label(request),
+                        existing_radio.id,
+                        resolved_brand,
+                        model,
+                        fcc_id,
+                        g_code,
+                        validation.get('status', ''),
+                        overwrite,
                     )
-                    continue
-
-                if overwrite:
-                    radio_obj, created = Radio.objects.update_or_create(
-                        brand=resolved_brand, model=model,
-                        defaults={'fcc_id': fcc_id}
-                    )
-                    if created:
-                        created_count += 1
-                        logger.info(
-                            "XML import [NEW] source=authorization_xml actor=%s "
-                            "radio_id=%s brand=%s model=%s fcc_id=%s "
-                            "grantee_id=%s validation_status=%s overwrite=%s",
-                            _actor_label(request),
-                            radio_obj.id,
-                            resolved_brand,
-                            model,
-                            fcc_id,
-                            g_code,
-                            validation.get('status', ''),
-                            overwrite,
-                        )
-                    else:
-                        updated_count += 1
-                        logger.info(
-                            "XML import [DUPLICATE_UPDATED] "
-                            "source=authorization_xml actor=%s radio_id=%s "
-                            "brand=%s model=%s fcc_id=%s grantee_id=%s "
-                            "validation_status=%s overwrite=%s",
-                            _actor_label(request),
-                            radio_obj.id,
-                            resolved_brand,
-                            model,
-                            fcc_id,
-                            g_code,
-                            validation.get('status', ''),
-                            overwrite,
-                        )
-                else:
-                    if not Radio.objects.filter(brand=resolved_brand, model=model).exists():
-                        created_radio = Radio.objects.create(brand=resolved_brand, model=model, fcc_id=fcc_id)
-                        created_count += 1
-                        logger.info(
-                            "XML import [NEW] source=authorization_xml actor=%s "
-                            "radio_id=%s brand=%s model=%s fcc_id=%s "
-                            "grantee_id=%s validation_status=%s overwrite=%s",
-                            _actor_label(request),
-                            created_radio.id,
-                            resolved_brand,
-                            model,
-                            fcc_id,
-                            g_code,
-                            validation.get('status', ''),
-                            overwrite,
-                        )
-                    else:
-                        skipped_count += 1
-                        logger.info(
-                            "XML import [DUPLICATE_SKIPPED] "
-                            "source=authorization_xml actor=%s brand=%s "
-                            "model=%s fcc_id=%s grantee_id=%s reason=exists "
-                            "validation_status=%s overwrite=%s",
-                            _actor_label(request),
-                            resolved_brand,
-                            model,
-                            fcc_id,
-                            g_code,
-                            validation.get('status', ''),
-                            overwrite,
-                        )
 
             logger.info(
-                "XML import confirmation result actor=%s total=%s created=%s updated=%s skipped=%s overwrite=%s",
+                "XML import confirmation result actor=%s total=%s created=%s "
+                "updated=%s skipped=%s overwrite=%s dry_run=%s "
+                "bypass_filter=%s filter_reasons=%s",
                 _actor_label(request),
                 total_records,
                 created_count,
                 updated_count,
                 skipped_count,
                 overwrite,
+                dry_run,
+                bypass_filter,
+                dict(sorted(filter_skip_reasons.items())),
             )
             
             # Build detailed success message
@@ -396,19 +383,24 @@ def import_grantee_radios(request):
         if form.is_valid():
             xml_file = form.cleaned_data['xml_file']
             overwrite = form.cleaned_data.get('overwrite_records', False)
+            bypass_filter = form.cleaned_data.get('bypass_filter', False)
+            dry_run = form.cleaned_data.get('dry_run', False)
             logger.info(
-                "XML upload attempt actor=%s filename=%s size=%s overwrite=%s",
+                "XML upload attempt actor=%s filename=%s size=%s overwrite=%s "
+                "dry_run=%s bypass_filter=%s",
                 _actor_label(request),
                 getattr(xml_file, 'name', ''),
                 getattr(xml_file, 'size', 0),
                 overwrite,
+                dry_run,
+                bypass_filter,
             )
             
-            # Read and sanitize XML content
+            raw_xml = xml_file.read()
             try:
-                xml_content = xml_file.read().decode('utf-8', errors='replace')
-            except Exception:
-                xml_content = xml_file.read().decode('iso-8859-1', errors='replace')
+                xml_content = raw_xml.decode('utf-8')
+            except UnicodeDecodeError:
+                xml_content = raw_xml.decode('iso-8859-1', errors='replace')
             
             xml_content = sanitize_xml_content(xml_content)
             
@@ -441,94 +433,79 @@ def import_grantee_radios(request):
                     {'form': form},
                 )
             
-            # Aggregate all rows by (brand, model), also capture country from first row
-            radio_data = {}
-            grantee_country = ''
-            new_row_count = 0
-            duplicate_row_count = 0
-            for row in root.findall('Row'):
-                fcc_id = row.findtext('fcc_id', '').strip()
-                if not fcc_id:
-                    continue
-                grantee_code, model = parse_fcc_id(fcc_id, grantee_map)
-                if not grantee_code or not model:
-                    logger.warning(
-                        "XML import [UNKNOWN_GRANTEE] "
-                        "source=authorization_xml actor=%s fcc_id=%s",
-                        _actor_label(request),
-                        fcc_id,
-                    )
-                    continue
-                brand_name = grantee_map.get(grantee_code, grantee_code)
-                # Capture country from first valid row
-                if not grantee_country:
-                    grantee_country = row.findtext('country', '').strip()
-                key = (brand_name, grantee_code, model)
-                if key not in radio_data:
-                    new_row_count += 1
-                    radio_data[key] = {
-                        'brand': brand_name,
-                        'grantee_code': grantee_code,
-                        'fcc_id': fcc_id,
-                        'model': model,
-                        'country': grantee_country,
-                        # FCC technical fields for classifier
-                        'application_purpose': row.findtext(
-                            'application_purpose', '',
-                        ).strip(),
-                        'grant_date': row.findtext('grant_date', '').strip(),
-                        'lower_freq_mhz': row.findtext(
-                            'lower_freq_mhz', '',
-                        ).strip(),
-                        'upper_freq_mhz': row.findtext(
-                            'upper_freq_mhz', '',
-                        ).strip(),
-                        'power_output': row.findtext(
-                            'power_output', '',
-                        ).strip(),
-                        'emission_designator': row.findtext(
-                            'emission_designator', '',
-                        ).strip(),
-                    }
-                    logger.info(
-                        "XML import [NEW_IN_UPLOAD] source=authorization_xml "
-                        "actor=%s fcc_id=%s grantee_id=%s brand=%s model=%s",
-                        _actor_label(request),
-                        fcc_id,
-                        grantee_code,
-                        brand_name,
-                        model,
-                    )
-                else:
-                    duplicate_row_count += 1
-                    logger.info(
-                        "XML import [DUPLICATE_IN_UPLOAD] "
-                        "source=authorization_xml actor=%s fcc_id=%s "
-                        "grantee_id=%s brand=%s model=%s",
-                        _actor_label(request),
-                        fcc_id,
-                        grantee_code,
-                        brand_name,
-                        model,
-                    )
-            
-            # Show preview with radio data stored as base64-encoded JSON for confirmation
-            preview = list(radio_data.values())
+            preview, duplicate_row_ids = _build_authorization_candidates(
+                root,
+                grantee_map,
+                filter_options=frequency_filter_options_from_values(
+                    os.environ,
+                    bypass_filter=bypass_filter,
+                ),
+            )
+            mark_database_duplicate_outcomes(preview)
+            for duplicate_fcc_id in duplicate_row_ids:
+                grantee_code, _ = split_fcc_id(duplicate_fcc_id)
+                logger.info(
+                    "XML import [DUPLICATE_IN_UPLOAD] "
+                    "source=authorization_xml actor=%s fcc_id=%s "
+                    "grantee_id=%s",
+                    _actor_label(request),
+                    duplicate_fcc_id,
+                    grantee_code,
+                )
+            for candidate in preview:
+                outcome = (
+                    'FILTER_SKIPPED'
+                    if not candidate['should_import']
+                    else 'DUPLICATE_IN_DATABASE'
+                    if candidate['database_outcome'] == 'DUPLICATE'
+                    else 'NEW_IN_UPLOAD'
+                )
+                logger.info(
+                    "XML import [%s] source=authorization_xml actor=%s "
+                    "fcc_id=%s grantee_id=%s brand=%s model=%s ranges=%s "
+                    "matched_categories=%s ignore_reasons=%s "
+                    "database_duplicate_by=%s",
+                    outcome,
+                    _actor_label(request),
+                    candidate['fcc_id'],
+                    candidate['grantee_code'],
+                    candidate['brand'],
+                    candidate['model'],
+                    candidate['frequency_ranges'],
+                    candidate['matched_categories'],
+                    candidate['ignore_reasons'],
+                    candidate['database_duplicate_by'],
+                )
+
             logger.info(
-                "XML preview generated actor=%s records=%s new=%s "
-                "duplicates=%s",
+                "XML preview generated actor=%s records=%s importable=%s "
+                "filter_skipped=%s duplicate_rows=%s dry_run=%s "
+                "bypass_filter=%s filter_reasons=%s",
                 _actor_label(request),
                 len(preview),
-                new_row_count,
-                duplicate_row_count,
+                sum(1 for row in preview if row['should_import']),
+                sum(1 for row in preview if not row['should_import']),
+                len(duplicate_row_ids),
+                dry_run,
+                bypass_filter,
+                dict(sorted(Counter(
+                    reason
+                    for row in preview
+                    for reason in row['ignore_reasons']
+                ).items())),
             )
-            radio_data_json = json.dumps(preview)
-            radio_data_b64 = base64.b64encode(radio_data_json.encode('utf-8')).decode('ascii')
+            radio_data_token = signing.dumps(
+                preview,
+                salt=_IMPORT_TOKEN_SALT,
+                compress=True,
+            )
             return render(request, 'radios/import_grantee_radios.html', {
                 'form': form,
                 'preview': preview,
                 'overwrite': overwrite,
-                'radio_data_b64': radio_data_b64,
+                'dry_run': dry_run,
+                'bypass_filter': bypass_filter,
+                'radio_data_token': radio_data_token,
             })
     else:
         logger.info("User action xml_import view actor=%s", _actor_label(request))

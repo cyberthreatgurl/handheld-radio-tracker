@@ -25,14 +25,17 @@ from radios.models import (
 )
 from radios.fcc_id_utils import (
     canonical_fcc_id,
-    fcc_id_stripped_expression,
     normalize_fcc_id_for_lookup,
     split_fcc_id,
-    strip_fcc_id_hyphens,
     _validate_grantee_code,
 )
 from radios.manual_extraction import extract_specs_from_text, extract_text_from_pdf_with_metadata
 from radios.fcc_validation import validate_fcc_brand_assignment
+from radios.fcc_import_filter import (
+    classify_fcc_frequency_rows,
+    frequency_filter_options_from_values,
+)
+from radios.fcc_import_service import find_radio_import_matches
 
 # Mapping from normalized FCC rule part strings to RadioServiceType names.
 # Keys are the canonical rule_part values stored in RadioServiceType.
@@ -4679,7 +4682,13 @@ def _detect_and_scrape_amateur_radio(radio, sec_metadata):
 # certification data (rule parts, frequencies, emission codes) tells us
 # what the device IS, not marketing keywords in user manuals.
 
-def _classify_fcc_device(primary_record, sec_metadata):
+def _classify_fcc_device(
+    primary_record,
+    sec_metadata,
+    *,
+    filter_options=None,
+    frequency_decision=None,
+):
     """Classify a device as a two-way radio using FCC technical fields.
 
     Checks rule parts, frequency ranges, and emission designators from
@@ -4696,8 +4705,37 @@ def _classify_fcc_device(primary_record, sec_metadata):
         two-way radio transmitter.  ``matched_tags`` lists which
         service types were matched (e.g. ['GMRS', 'VHF']).
     """
-    matched_tags: list[str] = []
+    filter_options = filter_options or frequency_filter_options_from_values(
+        os.environ,
+    )
+    oe_rows = sec_metadata.get('original_equipment_rows', [])
+    frequency_decision = frequency_decision or classify_fcc_frequency_rows(
+        primary_record.get('FCCId', ''),
+        oe_rows,
+        applicant_name=primary_record.get('grantee', ''),
+        options=filter_options,
+    )
+    matched_tags: list[str] = list(frequency_decision.matched_categories)
     reasons: list[str] = []
+    reasons.append(
+        f"frequency_categories={list(frequency_decision.matched_categories)}"
+    )
+    if frequency_decision.ignore_reasons:
+        reasons.append(
+            f"frequency_ignores={list(frequency_decision.ignore_reasons)}"
+        )
+
+    if not frequency_decision.should_import:
+        logger.info(
+            "FCC frequency filter [FILTER_SKIPPED] fcc_id=%s grantee_id=%s "
+            "ranges=%s matched_categories=%s ignore_reasons=%s",
+            primary_record.get('FCCId', ''),
+            split_fcc_id(primary_record.get('FCCId', ''))[0],
+            frequency_decision.ranges_for_log,
+            frequency_decision.matched_categories,
+            frequency_decision.ignore_reasons,
+        )
+        return False, matched_tags
 
     # ── Rule Parts check (highest weight) ──
     rule_parts = set(sec_metadata.get('rule_parts', []))
@@ -4707,25 +4745,9 @@ def _classify_fcc_device(primary_record, sec_metadata):
         reasons.append(f'rule_parts={sorted(radio_parts)}')
 
     # ── Frequency Range check ──
-    oe_rows = sec_metadata.get('original_equipment_rows', [])
-    freq_matched: set[str] = set()
-    for row in oe_rows:
-        try:
-            lower = float(row.get('lower_freq_mhz', 0) or 0)
-            upper = float(row.get('upper_freq_mhz', 0) or 0)
-        except (ValueError, TypeError):
-            continue
-        if lower <= 0 or upper <= 0:
-            continue
-        if lower > upper:
-            lower, upper = upper, lower
-
-        for band_low, band_high, label in _get_radio_freq_bands():
-            if lower <= band_high and upper >= band_low:
-                freq_matched.add(label)
+    freq_matched = set(frequency_decision.matched_categories)
 
     if freq_matched:
-        matched_tags.extend(sorted(freq_matched))
         reasons.append(f'freq_bands={sorted(freq_matched)}')
 
     # ── Emission Designator check ──
@@ -4756,17 +4778,9 @@ def _classify_fcc_device(primary_record, sec_metadata):
             matched_tags.append('TRANSCEIVER')
 
     # ── Decision ──
-    # A device is a two-way radio if:
-    # 1. It has a radio rule part (90, 95, 80, 87, 97, etc.) OR
-    # 2. It has a radio frequency band AND a radio emission designator OR
-    # 3. It has both radio frequency AND emission (strong signal even
-    #    without explicit radio rule parts — covers Part 15C amateur
-    #    radios filed as intentional radiators)
-    is_radio = (
-        bool(radio_parts)
-        or (bool(freq_matched) and has_radio_emission)
-        or ('TRANSCEIVER' in matched_tags)
-    )
+    # Frequency classification is the shared deterministic gate. Rule parts,
+    # emissions, and text enrich tags but cannot overturn an IGNORE decision.
+    is_radio = frequency_decision.should_import
 
     # Log classification for debugging
     if is_radio:
@@ -5304,9 +5318,14 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                        the grantee's last sync are processed (see
                        _grantee_sync_cutoff); older grants are skipped before
                        any FCC page lookups.
-
     Returns (count_added, count_updated, messages)
     """
+    bypass_filter = os.environ.get(
+        'FCC_IMPORT_BYPASS_FILTER', '',
+    ).lower() in {'1', 'true', 'yes'}
+    dry_run = os.environ.get(
+        'FCC_IMPORT_DRY_RUN', '',
+    ).lower() in {'1', 'true', 'yes'}
     messages = []
     ignored_codes = (
         set(IgnoredGrantee.ignored_codes()) | _module_only_grantee_codes()
@@ -5397,6 +5416,8 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
         start_date is None
         or (prior_cutoff is not None and _as_aware_datetime(start_date) <= prior_cutoff)
     )
+    if dry_run:
+        can_stamp_grantee = False
     synced_through = _as_aware_datetime(end_date) if end_date else timezone.now()
 
     if not records:
@@ -5433,6 +5454,7 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
     skipped_empty_metadata = 0
     skipped_stale = 0
     skipped_before_cutoff = 0
+    skipped_filter_reasons = Counter()
     deferred_grant_dates = []
     attached_reports = 0
     synced_oet_docs = 0
@@ -5550,16 +5572,11 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                 validation.get('provided_brand_name', ''),
             )
 
-        radios_with_fcc = list(
-            Radio.objects.annotate(
-                _fcc_stripped=fcc_id_stripped_expression('fcc_id'),
-            ).filter(
-                _fcc_stripped__iexact=strip_fcc_id_hyphens(fcc_id),
-            )
+        radios_with_fcc, existing_radio = find_radio_import_matches(
+            fcc_id,
+            brand_val,
+            product_code,
         )
-        existing_radio = None
-        if not radios_with_fcc:
-            existing_radio = Radio.objects.filter(brand=brand_val, model=product_code).first()
 
         stale_radios = {}
         has_radio = False
@@ -5590,6 +5607,16 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             has_radio = True
 
         if not has_radio:
+            if dry_run:
+                logger.info(
+                    "FCC sync [DRY_RUN_DUPLICATE] source=fcc_api query=%s "
+                    "fcc_id=%s grantee_id=%s existing_matches=%s",
+                    fcc_id_query,
+                    fcc_id,
+                    grantee_code,
+                    len(radios_with_fcc) + (1 if existing_radio else 0),
+                )
+                continue
             # When a date filter is active and the FCC record hasn't changed since
             # the last lookup, there is genuinely nothing new for this grant — skip
             # all secondary processing and move on to the next record.
@@ -5801,39 +5828,72 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
         # keyword-matching allowlist which was matching marketing terms
         # against technical field names (company names like "Kenwood"
         # never contain "TRANSCEIVER").
-        is_radio_device, classifier_tags = _classify_fcc_device(res, sec_metadata)
+        frequency_options = frequency_filter_options_from_values(
+            os.environ,
+            bypass_filter=bypass_filter,
+        )
+        frequency_decision = classify_fcc_frequency_rows(
+            fcc_id,
+            sec_metadata.get('original_equipment_rows', []),
+            applicant_name=res.get('grantee', ''),
+            options=frequency_options,
+        )
+        is_radio_device, classifier_tags = _classify_fcc_device(
+            res,
+            sec_metadata,
+            filter_options=frequency_options,
+            frequency_decision=frequency_decision,
+        )
 
         # Supplementary: still run the keyword allowlist against grant notes
         # and text_blob for tagging purposes (stored on the radio model).
         kw_matched = _allowlist_match_terms(res, sec_metadata, allowlist_terms)
 
-        if not is_radio_device and not is_specific_fcc_id and not is_change_in_id:
-            # Even for non-radio classifications, ingest OET exhibits for existing FCC-linked radios.
-            for radio in radios_with_fcc:
-                should_skip, _ = stale_radios.get(radio.id, (False, None))
-                if should_skip:
-                    continue
-                synced_oet_docs += _sync_oet_documents_for_radio(radio, fcc_id, sec_metadata, force_reload=force_reload)
-                _assign_service_types_from_rule_parts(
-                    radio, sec_metadata.get('rule_parts', []),
+        if not is_radio_device:
+            key_fob_signals = _detect_key_fob(
+                res,
+                sec_metadata,
+                product_code,
+            )
+            if key_fob_signals:
+                skipped_key_fob += 1
+                messages.append(
+                    f"Skipped {fcc_id}: key fob / remote / TPMS "
+                    f"signals ({', '.join(key_fob_signals)})."
                 )
-                _stamp_lookup_timestamp(radio, lookup_started_at)
+                logger.info(
+                    "FCC sync [FILTER_SKIPPED] source=fcc_api query=%s "
+                    "fcc_id=%s grantee_id=%s reason=key_fob signals=%s",
+                    fcc_id_query,
+                    fcc_id,
+                    grantee_code,
+                    ','.join(key_fob_signals),
+                )
+                continue
             skipped_non_radio += 1
-            # No rule parts usually means an FCC page failed (503) rather
-            # than a genuine non-radio; keep the grant inside the next
-            # sync's window so it is classified again.
-            if not sec_metadata.get('rule_parts'):
+            skipped_filter_reasons.update(
+                frequency_decision.ignore_reasons,
+            )
+            # Missing ranges from a real FCC record are not definitive when
+            # the source fetch may have been incomplete; keep it in the next
+            # incremental window.
+            if (
+                not sec_metadata.get('original_equipment_rows')
+                and not sec_metadata.get('rule_parts')
+            ):
                 deferred_grant_dates.append(record_grant_date)
             logger.info(
-                "FCC ingest skipped record source=fcc_api query=%s "
-                "fcc_id=%s reason=not_a_radio_device "
-                "rule_parts=%s primary_purpose=%s "
-                "metadata_record_count=%s",
+                "FCC sync [FILTER_SKIPPED] source=fcc_api query=%s "
+                "fcc_id=%s grantee_id=%s reason=frequency_filter "
+                "classifier_tags=%s rule_parts=%s primary_purpose=%s "
+                "frequency_rows=%s",
                 fcc_id_query,
                 fcc_id,
+                grantee_code,
+                classifier_tags,
                 sec_metadata.get('rule_parts', []),
                 res.get('applicationPurpose', ''),
-                sec_metadata.get('record_count', 0),
+                sec_metadata.get('original_equipment_rows', []),
             )
             continue
 
@@ -5918,6 +5978,21 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                 fcc_id_query,
                 fcc_id,
                 rule_parts_for_check,
+            )
+            continue
+
+        if dry_run:
+            existing_count = len(radios_with_fcc) + (1 if existing_radio else 0)
+            logger.info(
+                "FCC sync [DRY_RUN] source=fcc_api query=%s fcc_id=%s "
+                "grantee_id=%s matched_categories=%s existing_matches=%s "
+                "would_create=%s",
+                fcc_id_query,
+                fcc_id,
+                grantee_code,
+                classifier_tags,
+                existing_count,
+                not bool(existing_count),
             )
             continue
 
@@ -6213,7 +6288,8 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
         )
     if skipped_non_radio:
         messages.append(
-            f"Skipped {skipped_non_radio} records that did not match FCC_RADIO_ALLOWLIST_TERMS ({','.join(allowlist_terms)})."
+            f"Skipped {skipped_non_radio} records by frequency filter "
+            f"({dict(sorted(skipped_filter_reasons.items()))})."
         )
     if skipped_denylist:
         messages.append(
@@ -6246,7 +6322,7 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
     if can_stamp_grantee:
         _stamp_grantee_sync(exact_grantee, synced_through, deferred_grant_dates)
     logger.info(
-        "FCC sync completed query=%s added=%s updated=%s exact_grantee=%s skipped_before_cutoff=%s skipped_non_exact=%s skipped_non_radio=%s skipped_denylist=%s skipped_ignored_rule_part=%s skipped_key_fob=%s skipped_empty_metadata=%s skipped_stale_lookup=%s attached_test_reports=%s synced_oet_documents=%s",
+        "FCC sync completed query=%s added=%s updated=%s exact_grantee=%s skipped_before_cutoff=%s skipped_non_exact=%s skipped_non_radio=%s skipped_filter_reasons=%s skipped_denylist=%s skipped_ignored_rule_part=%s skipped_key_fob=%s skipped_empty_metadata=%s skipped_stale_lookup=%s attached_test_reports=%s synced_oet_documents=%s",
         fcc_id_query,
         count_added,
         count_updated,
@@ -6254,6 +6330,7 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
         skipped_before_cutoff,
         skipped_non_exact,
         skipped_non_radio,
+        dict(sorted(skipped_filter_reasons.items())),
         skipped_denylist,
         skipped_ignored_rule_part,
         skipped_key_fob,

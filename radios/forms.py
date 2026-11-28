@@ -369,6 +369,16 @@ class ImportGranteeXMLForm(forms.Form):
         required=False,
         help_text="If checked, existing records will be updated."
     )
+    bypass_filter = forms.BooleanField(
+        label="Bypass frequency filter",
+        required=False,
+        help_text="Import explicitly reviewed records even when frequency filtering would skip them.",
+    )
+    dry_run = forms.BooleanField(
+        label="Dry run",
+        required=False,
+        help_text="Preview decisions without creating or updating radio records.",
+    )
 
 
 class DocumentUploadForm(forms.Form):
