@@ -867,6 +867,7 @@ class RadioManual(models.Model):
         UPLOADED = 'uploaded', 'Uploaded'
         REVIEW = 'review', 'Needs Review'
         LINKED = 'linked', 'Linked'
+        PROCESSING = 'processing', 'Processing'
         ERROR = 'error', 'Error'
 
     class DocType(models.TextChoices):

@@ -1661,7 +1661,7 @@ def _submit_generic_search_form_via_playwright_on_thread(fcc_id):
 
         # Wait for results table to render
         try:
-            page.wait_for_selector('tbody#offTblBdy', timeout=15000)
+            page.wait_for_selector('tbody#offTblBdy', timeout=5000)
         except Exception:
             logger.info(
                 'FCC browser fallback search table wait timeout fcc_id=%s', fcc_id,
@@ -3018,8 +3018,15 @@ def sync_radio_oet_documents(radio, *, force_reload=False):
         stored = RadioOETDocument.objects.filter(
             radio=radio,
             fcc_id__iexact=radio.fcc_id,
-        ).count()
-        status = 'complete' if downloaded or stored >= discovered else 'partial'
+        ).exclude(document_file='').count()
+        discovered = len(_dedupe_oet_documents(
+            metadata.get('oet_documents', []),
+        ))
+        status = (
+            'complete'
+            if downloaded >= discovered or stored >= discovered
+            else 'partial'
+        )
         Radio.objects.filter(pk=radio.pk).update(
             oet_sync_status=status,
             oet_documents_discovered_count=discovered,
@@ -3099,7 +3106,7 @@ def _sync_manual_record_for_oet_document(radio, fcc_id, oet_doc):
         return False
 
     manual_doc.doc_type = doc_type
-    manual_doc.status = RadioManual.ProcessingStatus.LINKED
+    manual_doc.status = RadioManual.ProcessingStatus.PROCESSING
     manual_doc.extraction_confidence = 1.0
     # Merge with existing extracted_data so that spec_extraction (written by
     # _backfill_radio_specs_from_manual_doc on the first pass) is preserved.
@@ -3139,7 +3146,12 @@ def _sync_manual_record_for_oet_document(radio, fcc_id, oet_doc):
         manual_doc.manual_pdf.save(filename, ContentFile(content), save=False)
 
     manual_doc.save()
-    _backfill_radio_specs_from_manual_doc(radio, manual_doc)
+    _threading.Thread(
+        target=_process_oet_manual_extraction,
+        args=(radio.pk, manual_doc.pk),
+        daemon=True,
+        name=f"oet-manual-{manual_doc.pk}",
+    ).start()
 
     logger.info(
         'FCC manual library sync radio_id=%s fcc_id=%s manual_id=%s oet_doc_id=%s doc_type=%s created=%s source_url=%s',
@@ -3152,6 +3164,45 @@ def _sync_manual_record_for_oet_document(radio, fcc_id, oet_doc):
         source_url,
     )
     return created
+
+
+def _process_oet_manual_extraction(radio_id, manual_id):
+    """Extract OCR/specs asynchronously after the FCC files are persisted."""
+    from django.db import close_old_connections
+
+    os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
+    close_old_connections()
+    try:
+        radio = Radio.objects.get(pk=radio_id)
+        manual_doc = RadioManual.objects.get(pk=manual_id)
+        _backfill_radio_specs_from_manual_doc(radio, manual_doc)
+        manual_doc.refresh_from_db()
+        RadioManual.objects.filter(pk=manual_id).update(
+            status=RadioManual.ProcessingStatus.LINKED,
+        )
+        logger.info(
+            "FCC manual extraction complete radio_id=%s manual_id=%s",
+            radio_id,
+            manual_id,
+        )
+    except Exception as exc:
+        failed_manual = RadioManual.objects.filter(pk=manual_id).first()
+        extracted_data = (
+            dict(failed_manual.extracted_data or {})
+            if failed_manual else {}
+        )
+        extracted_data['processing_error'] = str(exc)[:1000]
+        RadioManual.objects.filter(pk=manual_id).update(
+            status=RadioManual.ProcessingStatus.ERROR,
+            extracted_data=extracted_data,
+        )
+        logger.exception(
+            "FCC manual extraction failed radio_id=%s manual_id=%s",
+            radio_id,
+            manual_id,
+        )
+    finally:
+        close_old_connections()
 
 
 def _normalize_fcc_rule_part(raw_part):
@@ -3440,6 +3491,25 @@ def _document_url_conflicts(document_url, fcc_id):
     )
 
 
+def _dedupe_oet_documents(documents):
+    deduped = {}
+    for document in documents or []:
+        key = (
+            (document.get('document_url') or '').strip(),
+            (document.get('view_attachment') or '').strip(),
+        )
+        if not any(key):
+            continue
+        if key not in deduped:
+            deduped[key] = document
+        elif (
+            document.get('exhibit_type')
+            and not deduped[key].get('exhibit_type')
+        ):
+            deduped[key] = document
+    return list(deduped.values())
+
+
 def _sync_oet_documents_for_radio(radio, fcc_id, secondary_metadata, force_reload=False):
     # De-duplicate: if this FCC ID was already fully synced in the current run,
     # just copy documents from sibling radios instead of re-processing.
@@ -3447,7 +3517,10 @@ def _sync_oet_documents_for_radio(radio, fcc_id, secondary_metadata, force_reloa
     if fcc_id_norm and fcc_id_norm in _synced_oet_fcc_ids:
         return _copy_oet_docs_between_radios(radio, fcc_id)
 
-    documents = secondary_metadata.get('oet_documents', []) if secondary_metadata else []
+    documents = _dedupe_oet_documents(
+        secondary_metadata.get('oet_documents', [])
+        if secondary_metadata else []
+    )
     logger.info(
         "FCC OET sync start radio_id=%s radio_fcc_id=%s requested_fcc_id=%s metadata_doc_count=%s",
         getattr(radio, 'id', None),
@@ -3536,24 +3609,6 @@ def _sync_oet_documents_for_radio(radio, fcc_id, secondary_metadata, force_reloa
             fcc_id,
             stale_deleted,
         )
-
-    # Deduplicate documents: the HTML-table parser and the bare-attachment-link parser
-    # both run on the same page and can produce entries for the same attachment URL.
-    # The HTML parser may populate exhibit_type/dates; the attachment parser always leaves
-    # them empty.  When both match the same (document_url, view_attachment) key the
-    # update_or_create in the loop below would overwrite the good metadata with blanks on
-    # the second pass.  Resolve by keeping the entry with more metadata for each key.
-    _dedup: dict = {}
-    for _doc in documents:
-        _key = (
-            (_doc.get('document_url') or '').strip(),
-            (_doc.get('view_attachment') or '').strip(),
-        )
-        if _key not in _dedup:
-            _dedup[_key] = _doc
-        elif _doc.get('exhibit_type') and not _dedup[_key].get('exhibit_type'):
-            _dedup[_key] = _doc
-    documents = list(_dedup.values())
 
     for document in documents:
         view_attachment = (document.get('view_attachment') or '').strip()
@@ -3655,6 +3710,25 @@ def _sync_oet_documents_for_radio(radio, fcc_id, secondary_metadata, force_reloa
         )
     if fcc_id_norm and synced:
         _synced_oet_fcc_ids.add(fcc_id_norm)
+    stored_documents = RadioOETDocument.objects.filter(
+        radio=radio,
+        fcc_id__iexact=fcc_id,
+    ).count()
+    stored_files = RadioOETDocument.objects.filter(
+        radio=radio,
+        fcc_id__iexact=fcc_id,
+    ).exclude(document_file='').count()
+    Radio.objects.filter(pk=radio.pk).update(
+        oet_sync_status=(
+            'complete'
+            if stored_documents >= len(documents)
+            else 'partial'
+        ),
+        oet_documents_discovered_count=len(documents),
+        oet_documents_downloaded_count=stored_files,
+        oet_documents_last_success_at=timezone.now(),
+        oet_documents_failure_reason='',
+    )
     return synced
 
 
@@ -6592,18 +6666,16 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                             PendingFCCImport.Status.UPDATED,
                         )
                     logger.info(
-                        (
-                            'FCC sync [DUPLICATE_UPDATED] source=fcc_api query=%s'
-                            ' action=update_by_fcc_id radio_id=%s brand=%s model=%s'
-                            ' fcc_id=%s grantee_id=%s validation_status=%s'
-                            ' grant_date=%s is_whitelabel=%s'
-                            ' allowlist_terms=%s',
-                            fcc_id_query, radio.id, radio.brand, radio.model,
-                            fcc_id, grantee_code,
-                            validation.get('status', ''),
-                            radio.grant_date, radio.is_a_whitelabel,
-                            radio.allowlist_terms,
-                        )
+                        'FCC sync [DUPLICATE_UPDATED] source=fcc_api '
+                        'query=%s action=update_by_fcc_id radio_id=%s '
+                        'brand=%s model=%s fcc_id=%s grantee_id=%s '
+                        'validation_status=%s grant_date=%s '
+                        'is_whitelabel=%s allowlist_terms=%s',
+                        fcc_id_query, radio.id, radio.brand, radio.model,
+                        fcc_id, grantee_code,
+                        validation.get('status', ''),
+                        radio.grant_date, radio.is_a_whitelabel,
+                        radio.allowlist_terms,
                     )
                 else:
                     _stamp_lookup_timestamp(radio, lookup_started_at)

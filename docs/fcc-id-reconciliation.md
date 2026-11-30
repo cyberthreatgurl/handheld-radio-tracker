@@ -130,6 +130,17 @@ Migration `0057_lazy_oet_sync_state` stores the lazy state fields and was
 applied to the shared PostgreSQL database during implementation. The normal
 Docker entrypoint remains responsible for applying it in other deployments.
 
+The OET performance refinements are:
+
+- OET/manual records are persisted synchronously, while OCR and spec
+  extraction run in a named background thread after the PDF is saved.
+- Manual processing uses `processing`, `linked`, or `error` status.
+- OET discovery counts use deduplicated document URL and attachment-name keys.
+- A successful OET sync updates the lazy state to `complete`, preventing a
+  redundant sync after redirecting from Force reload.
+- Browser table waits were reduced from 15 seconds to 5 seconds before the
+  hyphen-product fallback is attempted.
+
 ## Reconciliation conflict example
 
 `TIDRADIO TD-H8-GMRS` matched FCC ID `2AWL3-TDH8GMRS`, but that FCC ID was

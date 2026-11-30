@@ -541,6 +541,28 @@ class LazyOetSyncTest(TestCase):
         self.assertEqual(radio.oet_sync_status, 'complete')
         self.assertIsNotNone(radio.oet_documents_last_attempt_at)
 
+    def test_oet_counts_use_deduplicated_documents(self):
+        documents = [
+            {
+                'document_url': 'https://apps.fcc.gov/doc/1',
+                'view_attachment': 'Test Report',
+            },
+            {
+                'document_url': 'https://apps.fcc.gov/doc/1',
+                'view_attachment': 'Test Report',
+                'exhibit_type': 'Test Report',
+            },
+            {
+                'document_url': 'https://apps.fcc.gov/doc/2',
+                'view_attachment': 'Manual',
+            },
+        ]
+
+        deduped = fcc_utils._dedupe_oet_documents(documents)
+
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(deduped[0]['exhibit_type'], 'Test Report')
+
 
 class NormalizeRulePartTest(TestCase):
     """Regression: rule part normalization for ignored/key-fob matching."""
