@@ -803,8 +803,10 @@ def sync_brand_fcc_view(request, pk):
 
 
 def _run_sync_grantee_documents(radio_ids):
+    import os
     from django.db import close_old_connections
 
+    os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
     close_old_connections()
     try:
         for radio in Radio.objects.filter(pk__in=radio_ids):
@@ -1095,8 +1097,10 @@ class RadioDetailView(DetailView):
 
     @staticmethod
     def _lazy_sync_oet_documents(radio_id):
+        import os
         from django.db import close_old_connections
 
+        os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
         close_old_connections()
         try:
             radio = Radio.objects.get(pk=radio_id)

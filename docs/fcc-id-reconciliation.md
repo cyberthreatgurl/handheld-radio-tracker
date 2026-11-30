@@ -115,6 +115,10 @@ Bulk FCC sync defers OET/test document downloads by default:
 - `not_checked`, `queued`, `syncing`, `complete`, `partial`,
   `rate_limited`, and `failed` states are stored on the radio.
 - A five-minute cooldown prevents repeated lazy retries after a 429.
+- The document worker explicitly enables synchronous ORM access because
+  Playwright establishes an async context; without this, document discovery
+  can succeed and the following Django queries fail with
+  `SynchronousOnlyOperation`.
 - Checking **Force reload** on the radio's FCC Update bypasses lazy deferral
   and requests documents immediately.
 

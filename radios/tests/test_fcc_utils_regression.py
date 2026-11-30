@@ -513,6 +513,10 @@ class LazyOetSyncTest(TestCase):
         self.assertEqual(radio.oet_sync_status, 'complete')
         self.assertEqual(radio.oet_documents_discovered_count, 2)
         sync_documents.assert_called_once()
+        self.assertEqual(
+            os.environ.get('DJANGO_ALLOW_ASYNC_UNSAFE'),
+            'true',
+        )
 
     @patch('radios.fcc_utils._sync_oet_documents_for_radio', return_value=0)
     @patch(

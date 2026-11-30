@@ -2969,6 +2969,7 @@ def _download_oet_document_bytes_via_browser(url, referer_url=''):
 
 def sync_radio_oet_documents(radio, *, force_reload=False):
     """Fetch and download OET documents for one radio, with state tracking."""
+    os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
     retry_after = radio.oet_documents_last_attempt_at
     last_state_at = radio.oet_documents_last_attempt_at
     if (
