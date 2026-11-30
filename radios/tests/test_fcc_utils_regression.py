@@ -29,7 +29,7 @@ from ..fcc_utils import (
     _fcc_request_with_retry,
     fetch_and_sync_fcc_id,
 )
-from ..models import Radio
+from ..models import Brand, Radio
 
 # Import the module directly to test env-dependent functions
 from .. import fcc_utils
@@ -420,6 +420,101 @@ class FCC503FastFailTest(TestCase):
         self.assertEqual(result.status_code, 200)
 
 
+class FCCRequestThrottleTest(TestCase):
+    def tearDown(self):
+        fcc_utils._fcc_next_request_at = 0.0
+
+    def test_429_honors_retry_after_before_retry(self):
+        throttled = Mock(
+            status_code=429,
+            headers={'Retry-After': '7'},
+        )
+        success = Mock(status_code=200, headers={})
+        session = Mock()
+        session.get.side_effect = [throttled, success]
+
+        with patch(
+            'radios.fcc_utils._wait_for_fcc_request_slot',
+        ), patch(
+            'radios.fcc_utils._set_fcc_cooldown',
+        ) as cooldown:
+            result = fcc_utils._fcc_request_with_retry(
+                'get',
+                'https://example.com/fcc',
+                session=session,
+                retries=1,
+            )
+
+        self.assertIs(result, success)
+        self.assertEqual(session.get.call_count, 2)
+        cooldown.assert_called_once_with(7.0, 'http_429')
+
+    def test_final_429_sets_default_cooldown(self):
+        throttled = Mock(status_code=429, headers={})
+        session = Mock()
+        session.get.return_value = throttled
+
+        with patch(
+            'radios.fcc_utils._wait_for_fcc_request_slot',
+        ), patch(
+            'radios.fcc_utils._set_fcc_cooldown',
+        ) as cooldown:
+            result = fcc_utils._fcc_request_with_retry(
+                'get',
+                'https://example.com/fcc',
+                session=session,
+                retries=0,
+            )
+
+        self.assertIs(result, throttled)
+        cooldown.assert_called_once_with(60.0, 'http_429')
+
+    def test_403_is_not_retried(self):
+        denied = Mock(status_code=403, headers={})
+        session = Mock()
+        session.get.return_value = denied
+
+        with patch('radios.fcc_utils._wait_for_fcc_request_slot'):
+            result = fcc_utils._fcc_request_with_retry(
+                'get',
+                'https://example.com/fcc',
+                session=session,
+                retries=3,
+            )
+
+        self.assertIs(result, denied)
+        session.get.assert_called_once()
+
+
+class LazyOetSyncTest(TestCase):
+    @patch('radios.fcc_utils._sync_oet_documents_for_radio', return_value=2)
+    @patch('radios.fcc_utils.fetch_fcc_secondary_metadata')
+    def test_single_radio_sync_records_document_state(
+        self,
+        fetch_metadata,
+        sync_documents,
+    ):
+        fetch_metadata.return_value = {
+            'oet_documents': [
+                {'document_url': 'https://apps.fcc.gov/1'},
+                {'document_url': 'https://apps.fcc.gov/2'},
+            ],
+        }
+        radio = Radio.objects.create(
+            brand='Test',
+            model='Lazy',
+            fcc_id='2AAAA-LAZY',
+        )
+
+        downloaded = fcc_utils.sync_radio_oet_documents(radio)
+
+        self.assertEqual(downloaded, 2)
+        radio.refresh_from_db()
+        self.assertEqual(radio.oet_sync_status, 'complete')
+        self.assertEqual(radio.oet_documents_discovered_count, 2)
+        sync_documents.assert_called_once()
+
+
 class NormalizeRulePartTest(TestCase):
     """Regression: rule part normalization for ignored/key-fob matching."""
 
@@ -751,3 +846,185 @@ class KeyFobSyncSkipTest(TestCase):
             fetch_and_sync_fcc_id('2AOKM-WIFI')
 
         self.assertFalse(Radio.objects.filter(fcc_id='2AOKM-WIFI').exists())
+
+    def test_manual_radio_without_fcc_id_is_enriched_by_alias_match(self):
+        Brand.objects.create(
+            name='PO FUNG ELECTRONIC',
+            alias='Baofeng',
+            grantee_code='2AJGM',
+        )
+        radio = Radio.objects.create(
+            brand='Baofeng',
+            model='5RH',
+        )
+        primary = self._primary_response(
+            '2AJGM-5RH',
+            'Original Equipment',
+            grantee='PO FUNG ELECTRONIC',
+        )
+        meta = {
+            'record_count': 1,
+            'text_blob': 'portable transceiver',
+            'rule_parts': ['95E'],
+            'application_id': 'abc123',
+            'original_equipment_rows': [{
+                'lower_freq_mhz': '462.56',
+                'upper_freq_mhz': '462.71',
+                'grant_date': '04/21/2021',
+            }],
+            'oet_documents': [],
+            'original_fcc_id_from_tcb': '',
+        }
+        with patch(
+            'radios.fcc_utils._fcc_request_with_retry',
+            return_value=primary,
+        ), patch(
+            'radios.fcc_utils.fetch_fcc_secondary_metadata',
+            return_value=meta,
+        ), patch(
+            'radios.fcc_utils.validate_fcc_brand_assignment',
+            return_value={
+                'status': 'valid',
+                'resolved_brand_name': 'PO FUNG ELECTRONIC',
+            },
+        ), patch(
+            'radios.fcc_utils._attach_test_reports_to_radio',
+            return_value=1,
+        ) as attach_reports, patch(
+            'radios.fcc_utils._sync_oet_documents_for_radio',
+            return_value=1,
+        ) as sync_oet, patch(
+            'radios.fcc_utils._sync_radio_certifications',
+        ) as sync_certifications, patch(
+            'radios.fcc_utils._detect_and_scrape_amateur_radio',
+        ):
+            added, updated, _messages = fetch_and_sync_fcc_id(
+                '2AJGM-5RH',
+            )
+
+        self.assertEqual((added, updated), (0, 1))
+        self.assertEqual(Radio.objects.count(), 1)
+        radio.refresh_from_db()
+        self.assertEqual(radio.fcc_id, '2AJGM-5RH')
+        attach_reports.assert_called_once()
+        sync_oet.assert_not_called()
+        self.assertEqual(radio.oet_sync_status, 'not_checked')
+        sync_certifications.assert_called_once()
+
+    def test_existing_oet_url_recovers_documents_during_metadata_outage(self):
+        radio = Radio.objects.create(
+            brand='Tidradio',
+            model='TDH8GMRS',
+            fcc_id='2AWL3-TDH8GMRS',
+            oet_page_url=(
+                'https://apps.fcc.gov/oetcf/eas/reports/'
+                'ViewExhibitReport.cfm?application_id=example&mode=Exhibits'
+            ),
+        )
+        primary = self._primary_response(
+            '2AWL3-TDH8GMRS',
+            'Original Equipment',
+            grantee='Tidradio',
+        )
+        empty_meta = {
+            'record_count': 0,
+            'text_blob': '',
+            'matched_keys': [],
+            'test_report_candidates': [],
+            'original_equipment_rows': [],
+            'oet_documents': [],
+            'rule_parts': [],
+            'original_fcc_id_from_tcb': '',
+        }
+        recovered_docs = [{
+            'view_attachment': 'Test Report',
+            'document_url': (
+                'https://apps.fcc.gov/eas/'
+                'GetApplicationAttachment.html?id=6324270'
+            ),
+            'exhibit_type': 'Test Report',
+            'display_type': 'pdf',
+        }]
+        with patch(
+            'radios.fcc_utils._fcc_request_with_retry',
+            return_value=primary,
+        ), patch(
+            'radios.fcc_utils.fetch_fcc_secondary_metadata',
+            return_value=dict(empty_meta),
+        ), patch(
+            'radios.fcc_utils._fetch_oet_documents_from_html',
+            return_value=recovered_docs,
+        ) as fetch_docs, patch(
+            'radios.fcc_utils._fcc_playwright_down',
+            True,
+        ), patch(
+            'radios.fcc_utils._sync_oet_documents_for_radio',
+            return_value=1,
+        ) as sync_docs:
+            added, updated, messages = fetch_and_sync_fcc_id(
+                '2AWL3-TDH8GMRS',
+                force_reload=True,
+                honor_skip_lists=False,
+                preserve_existing=True,
+            )
+
+        self.assertEqual((added, updated), (0, 1))
+        sync_docs.assert_called_once_with(
+            radio,
+            '2AWL3-TDH8GMRS',
+            {
+                **empty_meta,
+                'record_count': 1,
+                'oet_documents': recovered_docs,
+            },
+            force_reload=True,
+        )
+        fetch_docs.assert_called_once()
+        self.assertTrue(
+            any('pending' in message.lower() for message in messages),
+        )
+
+    def test_fcc_list_query_preserves_hyphen_before_compact_fallback(self):
+        response = self._primary_response(
+            '2AWL3-TDH8GMRS',
+            'Original Equipment',
+            grantee='Tidradio',
+        )
+        with patch(
+            'radios.fcc_utils._fcc_request_with_retry',
+            return_value=response,
+        ) as request, patch(
+            'radios.fcc_utils.fetch_fcc_secondary_metadata',
+            return_value={
+                'record_count': 1,
+                'text_blob': 'portable transceiver',
+                'rule_parts': ['95E'],
+                'application_id': 'abc123',
+                'original_equipment_rows': [{
+                    'lower_freq_mhz': '462.56',
+                    'upper_freq_mhz': '462.71',
+                }],
+                'oet_documents': [],
+                'original_fcc_id_from_tcb': '',
+            },
+        ), patch(
+            'radios.fcc_utils._attach_test_reports_to_radio',
+            return_value=0,
+        ), patch(
+            'radios.fcc_utils._sync_oet_documents_for_radio',
+            return_value=0,
+        ), patch(
+            'radios.fcc_utils._sync_radio_certifications',
+        ), patch(
+            'radios.fcc_utils._detect_and_scrape_amateur_radio',
+        ):
+            fetch_and_sync_fcc_id(
+                '2AWL3-TDH8GMRS',
+                force_reload=True,
+                honor_skip_lists=False,
+            )
+
+        self.assertIn(
+            'fccId=2AWL3-TDH8GMRS',
+            request.call_args_list[0].args[1],
+        )

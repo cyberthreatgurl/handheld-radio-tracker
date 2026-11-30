@@ -40,6 +40,7 @@
                 <div>
                     <label for="query" class="block text-sm font-medium text-gray-700">Search</label>
                     {{ search_form.query }}
+                    <div class="relative" data-radio-suggestions-for="id_query"></div>
                 </div>
                 <div>
                     <label for="brand" class="block text-sm font-medium text-gray-700">Brand</label>
@@ -243,6 +244,7 @@
         </table>
       </div>
     </form>
+    {% include 'radios/search_autocomplete.html' %}
 
     <!-- Pagination -->
     {% if is_paginated %}

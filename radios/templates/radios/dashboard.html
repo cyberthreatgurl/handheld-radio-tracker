@@ -13,12 +13,13 @@
         <!-- Global Search -->
         <div class="mt-4 sm:mt-0 flex-1 max-w-md sm:ml-4">
             <form action="{% url 'radio_list' %}" method="get" class="flex relative w-full">
-                <input type="text" name="query" class="focus:ring-indigo-500 focus:border-indigo-500 block w-full sm:text-sm border-gray-300 rounded-l-md p-2 border" placeholder="Search brands, models, or FCC IDs...">
+                <input type="text" name="query" autocomplete="off" data-radio-autocomplete="true" class="focus:ring-indigo-500 focus:border-indigo-500 block w-full sm:text-sm border-gray-300 rounded-l-md p-2 border" placeholder="Search brands, models, or FCC IDs...">
                 <button type="submit" class="inline-flex justify-center flex-shrink-0 items-center px-4 py-2 border border-transparent text-sm font-medium rounded-r-md text-white bg-indigo-600 hover:bg-indigo-700">
                     Search
                 </button>
             </form>
         </div>
+        {% include 'radios/search_autocomplete.html' %}
     </div>
 
     <!-- Stats -->

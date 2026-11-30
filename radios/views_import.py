@@ -248,7 +248,7 @@ def import_grantee_radios(request):
                     auth_brand.country = data['country']
                     auth_brand.save(update_fields=['country'])
 
-                fcc_matches, existing_radio = find_radio_import_matches(
+                fcc_matches, existing_radio, match_type = find_radio_import_matches(
                     fcc_id,
                     resolved_brand,
                     model,
@@ -334,6 +334,34 @@ def import_grantee_radios(request):
                         g_code,
                         validation.get('status', ''),
                         overwrite,
+                    )
+                elif match_type == 'model_alias':
+                    radio_obj = existing_radio
+                    radio_obj.fcc_id = fcc_id
+                    radio_obj.manufacturer = auth_mfr
+                    radio_obj.allowlist_terms = sorted(set(
+                        (radio_obj.allowlist_terms or [])
+                        + list(decision.matched_categories)
+                    ))
+                    radio_obj.save()
+                    updated_count += 1
+                    _sync_radio_certifications(
+                        radio_obj,
+                        fcc_id,
+                        sec_meta,
+                    )
+                    logger.info(
+                        "XML import [DUPLICATE_UPDATED_ALIAS] "
+                        "source=authorization_xml actor=%s radio_id=%s "
+                        "brand=%s model=%s fcc_id=%s grantee_id=%s "
+                        "match_type=%s",
+                        _actor_label(request),
+                        radio_obj.id,
+                        radio_obj.brand,
+                        radio_obj.model,
+                        fcc_id,
+                        g_code,
+                        match_type,
                     )
                 else:
                     skipped_count += 1

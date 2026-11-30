@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import os
+import random
 import re
 import threading as _threading
 import time
+from email.utils import parsedate_to_datetime
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from html import unescape
@@ -20,13 +22,15 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 from radios.models import (
     Brand, FCCSyncState, GranteeSyncState, IgnoredGrantee, Manufacturer, Radio,
-    RadioFCCTestReport, RadioManual, RadioOETDocument, SyncSkippedGrantee,
+    PendingFCCImport, RadioFCCTestReport, RadioManual, RadioOETDocument,
+    SyncSkippedGrantee,
     normalize_grantee_code,
 )
 from radios.fcc_id_utils import (
     canonical_fcc_id,
     normalize_fcc_id_for_lookup,
     split_fcc_id,
+    strip_fcc_id_hyphens,
     _validate_grantee_code,
 )
 from radios.manual_extraction import extract_specs_from_text, extract_text_from_pdf_with_metadata
@@ -471,6 +475,8 @@ _OET_APP_ID_RE = re.compile(r'application_id=([A-Za-z0-9%+=/]+)', re.IGNORECASE)
 # e.g. /tcb/GetTcb731Report.do?applicationId=KRN6OLNepnfjuhLB5CIO0Q%3D%3D&fcc_id=DBZT20A
 _TCB_APP_ID_RE = re.compile(r'applicationId=([A-Za-z0-9%+=/]+)', re.IGNORECASE)
 FCC_RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+_fcc_request_lock = _threading.Lock()
+_fcc_next_request_at = 0.0
 
 
 def _normalize_brand_identity(value):
@@ -577,7 +583,53 @@ def _is_playwright_timeout_error(exc):
     )
 
 
-def _fcc_request_with_retry(method, url, *, session=None, retries=2, retry_delay=0.6, **kwargs):
+def _fcc_retry_after_seconds(response):
+    value = (getattr(response, 'headers', {}).get('Retry-After') or '').strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            now = datetime.now(retry_at.tzinfo)
+            return max(0.0, (retry_at - now).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _wait_for_fcc_request_slot():
+    """Serialize and jitter FCC requests across threads in this process."""
+    global _fcc_next_request_at
+    min_interval = float(os.environ.get('FCC_REQUEST_MIN_INTERVAL', '1.0'))
+    max_jitter = float(os.environ.get('FCC_REQUEST_JITTER_MAX', '0.75'))
+    with _fcc_request_lock:
+        delay = max(0.0, _fcc_next_request_at - time.monotonic())
+        if delay:
+            time.sleep(delay)
+        _fcc_next_request_at = (
+            time.monotonic()
+            + max(0.0, min_interval)
+            + random.uniform(0.0, max(0.0, max_jitter))
+        )
+
+
+def _set_fcc_cooldown(seconds, reason):
+    """Prevent new FCC requests during a server-requested cooldown."""
+    global _fcc_next_request_at
+    with _fcc_request_lock:
+        _fcc_next_request_at = max(
+            _fcc_next_request_at,
+            time.monotonic() + max(0.0, seconds),
+        )
+    logger.warning(
+        "FCC request cooldown reason=%s seconds=%.2f",
+        reason,
+        max(0.0, seconds),
+    )
+
+
+def _fcc_request_with_retry(method, url, *, session=None, retries=3, retry_delay=1.0, **kwargs):
     global _fcc_connection_down
     requester = session if session is not None else requests
     last_response = None
@@ -598,6 +650,7 @@ def _fcc_request_with_retry(method, url, *, session=None, retries=2, retry_delay
 
     for attempt in range(retries + 1):
         try:
+            _wait_for_fcc_request_slot()
             response = getattr(requester, method)(url, **kwargs)
         except Exception as exc:
             if _is_connection_timeout_error(exc):
@@ -614,7 +667,11 @@ def _fcc_request_with_retry(method, url, *, session=None, retries=2, retry_delay
                 "FCC request retry after exception method=%s url=%s attempt=%s retries=%s",
                 method.upper(), url, attempt + 1, retries,
             )
-            time.sleep(retry_delay * (attempt + 1))
+            _set_fcc_cooldown(
+                retry_delay * (2 ** attempt)
+                + random.uniform(0.0, 0.75),
+                'request_exception',
+            )
             continue
 
         last_response = response
@@ -629,13 +686,34 @@ def _fcc_request_with_retry(method, url, *, session=None, retries=2, retry_delay
             return response
 
         if response.status_code not in FCC_RETRY_STATUS_CODES or attempt >= retries:
+            if response.status_code == 429:
+                retry_after = _fcc_retry_after_seconds(response)
+                _set_fcc_cooldown(
+                    retry_after if retry_after is not None else 60.0,
+                    'http_429',
+                )
             return response
 
+        if response.status_code == 429:
+            retry_after = _fcc_retry_after_seconds(response)
+            cooldown = (
+                retry_after
+                if retry_after is not None
+                else retry_delay * (2 ** attempt)
+                + random.uniform(0.5, 1.5)
+            )
+        else:
+            cooldown = (
+                retry_delay * (2 ** attempt)
+                + random.uniform(0.0, 0.75)
+            )
         logger.info(
-            "FCC request retrying method=%s url=%s status=%s attempt=%s retries=%s",
+            "FCC request retrying method=%s url=%s status=%s "
+            "attempt=%s retries=%s cooldown=%.2f",
             method.upper(), url, response.status_code, attempt + 1, retries,
+            cooldown,
         )
-        time.sleep(retry_delay * (attempt + 1))
+        _set_fcc_cooldown(cooldown, f"http_{response.status_code}")
 
     return last_response
 
@@ -2809,7 +2887,11 @@ def _download_oet_document_bytes(url, referer_url=''):
 
     if response.status_code != 200:
         logger.info("FCC OET document download non-200 url=%s status=%s", url, response.status_code)
-        return b''
+        browser_content = _download_oet_document_bytes_via_browser(
+            url,
+            referer_url,
+        )
+        return browser_content
 
     content = response.content or b''
     if not content:
@@ -2825,6 +2907,121 @@ def _download_oet_document_bytes(url, referer_url=''):
         return b''
 
     return content
+
+
+def _download_oet_document_bytes_via_browser(url, referer_url=''):
+    """Download an FCC attachment through the same browser session/context."""
+    if _fcc_playwright_down:
+        return b''
+    try:
+        browser, _pw = _get_playwright_instance()
+    except Exception:
+        return b''
+    if browser is None:
+        return b''
+
+    page = None
+    try:
+        page = _new_fcc_page(browser)
+        if referer_url:
+            page.goto(referer_url, wait_until='domcontentloaded', timeout=30000)
+        response = page.request.get(
+            url,
+            headers={
+                'Referer': referer_url or OET_EXHIBITS_URL,
+            },
+            timeout=30000,
+        )
+        if not response.ok:
+            logger.info(
+                "FCC browser attachment non-200 url=%s status=%s",
+                url,
+                response.status,
+            )
+            return b''
+        content = response.body()
+        if (
+            not content
+            or content.lstrip().lower().startswith(b'<html')
+            or content.lstrip().lower().startswith(b'<!doctype html')
+        ):
+            return b''
+        logger.info(
+            "FCC browser attachment downloaded url=%s bytes=%s",
+            url,
+            len(content),
+        )
+        return content
+    except Exception:
+        logger.warning(
+            "FCC browser attachment download failed url=%s",
+            url,
+            exc_info=True,
+        )
+        return b''
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
+def sync_radio_oet_documents(radio, *, force_reload=False):
+    """Fetch and download OET documents for one radio, with state tracking."""
+    retry_after = radio.oet_documents_last_attempt_at
+    if (
+        not force_reload
+        and radio.oet_sync_status in {'queued', 'syncing'}
+    ):
+        return 0
+    if (
+        not force_reload
+        and radio.oet_sync_status == 'rate_limited'
+        and retry_after
+        and (timezone.now() - retry_after).total_seconds() < 300
+    ):
+        return 0
+
+    Radio.objects.filter(pk=radio.pk).update(
+        oet_sync_status='syncing',
+        oet_documents_last_attempt_at=timezone.now(),
+        oet_documents_failure_reason='',
+    )
+    try:
+        metadata = fetch_fcc_secondary_metadata(radio.fcc_id)
+        discovered = len(metadata.get('oet_documents', []))
+        downloaded = _sync_oet_documents_for_radio(
+            radio,
+            radio.fcc_id,
+            metadata,
+            force_reload=force_reload,
+        )
+        stored = RadioOETDocument.objects.filter(
+            radio=radio,
+            fcc_id__iexact=radio.fcc_id,
+        ).count()
+        status = 'complete' if downloaded or stored >= discovered else 'partial'
+        Radio.objects.filter(pk=radio.pk).update(
+            oet_sync_status=status,
+            oet_documents_discovered_count=discovered,
+            oet_documents_downloaded_count=stored,
+            oet_documents_last_success_at=timezone.now(),
+            oet_documents_failure_reason='',
+        )
+        return downloaded
+    except Exception as exc:
+        status = 'rate_limited' if '429' in str(exc) else 'failed'
+        Radio.objects.filter(pk=radio.pk).update(
+            oet_sync_status=status,
+            oet_documents_failure_reason=str(exc)[:1000],
+        )
+        logger.exception(
+            "FCC lazy OET sync failed radio_id=%s fcc_id=%s",
+            radio.pk,
+            radio.fcc_id,
+        )
+        return 0
 
 
 def _classify_oet_document_type(exhibit_type, view_attachment):
@@ -5300,6 +5497,53 @@ def _stamp_grantee_sync(grantee_code, synced_through, deferred_grant_dates):
     )
 
 
+def _mark_pending_fcc_import(
+    fcc_id,
+    grantee_code,
+    grantee_name,
+    grant_date,
+    failure_reason,
+):
+    pending, _created = PendingFCCImport.objects.get_or_create(
+        fcc_id=fcc_id,
+        defaults={
+            'grantee_code': grantee_code,
+            'grantee_name': grantee_name,
+            'grant_date': grant_date,
+        },
+    )
+    pending.grantee_code = grantee_code
+    pending.grantee_name = grantee_name or pending.grantee_name
+    pending.grant_date = grant_date or pending.grant_date
+    pending.status = PendingFCCImport.Status.PENDING_METADATA
+    pending.failure_reason = failure_reason
+    pending.filter_reasons = ''
+    pending.last_attempt_at = timezone.now()
+    pending.retry_count += 1
+    pending.resolved_at = None
+    pending.save()
+    return pending
+
+
+def _resolve_pending_fcc_import(fcc_id, status, filter_reasons=''):
+    pending = PendingFCCImport.objects.filter(fcc_id=fcc_id).first()
+    if pending is None:
+        return
+    pending.status = status
+    pending.filter_reasons = filter_reasons
+    pending.failure_reason = ''
+    pending.resolved_at = timezone.now()
+    pending.last_attempt_at = timezone.now()
+    pending.save(update_fields=[
+        'status',
+        'filter_reasons',
+        'failure_reason',
+        'resolved_at',
+        'last_attempt_at',
+        'updated_at',
+    ])
+
+
 def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_reload=False, honor_skip_lists=True, preserve_existing=False, full_history=False):
     """
     Fetches FCC ID data using curl_cffi and saves it to the database.
@@ -5325,6 +5569,10 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
     ).lower() in {'1', 'true', 'yes'}
     dry_run = os.environ.get(
         'FCC_IMPORT_DRY_RUN', '',
+    ).lower() in {'1', 'true', 'yes'}
+    defer_document_downloads = not force_reload and os.environ.get(
+        'FCC_DEFER_DOCUMENT_DOWNLOADS',
+        '1',
     ).lower() in {'1', 'true', 'yes'}
     messages = []
     ignored_codes = (
@@ -5356,7 +5604,8 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             q_grantee,
         )
         return 0, 0, messages
-    request_url = f"{URL}fccId={_extract_fcc_key(fcc_id_query)}"
+    query_variants = list(_fcc_lookup_variants(fcc_id_query))
+    request_url = f"{URL}fccId={query_variants[0]}"
     if start_date is not None:
         # Accept either a date or datetime object.
         sd = start_date.date() if hasattr(start_date, 'date') else start_date
@@ -5387,11 +5636,48 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
 
     try:
         data = xmltodict.parse(response.text)
-        wrapper = data.get("fCCIDInfoes", {})
-        if not wrapper:
-            logger.info("FCC sync empty wrapper query=%s", fcc_id_query)
+        wrapper = data.get("fCCIDInfoes") or {}
+        result = wrapper.get("fccidInfo", []) if wrapper else []
+        if not result:
+            for alternate_query in query_variants[1:]:
+                alternate_url = f"{URL}fccId={alternate_query}"
+                if start_date is not None:
+                    alternate_url += f"&startDate={sd.strftime('%m/%d/%Y')}"
+                if end_date is not None:
+                    alternate_url += f"&endDate={ed.strftime('%m/%d/%Y')}"
+                alternate_response = _fcc_request_with_retry(
+                    'get',
+                    alternate_url,
+                    impersonate='chrome124',
+                    timeout=15,
+                )
+                if alternate_response.status_code != 200:
+                    continue
+                alternate_data = xmltodict.parse(alternate_response.text)
+                alternate_wrapper = (
+                    alternate_data.get("fCCIDInfoes") or {}
+                )
+                result = (
+                    alternate_wrapper.get("fccidInfo", [])
+                    if alternate_wrapper else []
+                )
+                if result:
+                    request_url = alternate_url
+                    logger.info(
+                        "FCC sync alternate query matched query=%s "
+                        "alternate=%s original=%s",
+                        fcc_id_query,
+                        alternate_query,
+                        query_variants[0],
+                    )
+                    break
+        if not result:
+            logger.info(
+                "FCC sync empty wrapper query=%s tried=%s",
+                fcc_id_query,
+                query_variants,
+            )
             return 0, 0, messages
-        result = wrapper.get("fccidInfo", [])
     except Exception as e:
         messages.append(f"Failed to parse XML response: {e}")
         logger.exception("FCC sync parse failed query=%s", fcc_id_query)
@@ -5455,7 +5741,15 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
     skipped_stale = 0
     skipped_before_cutoff = 0
     skipped_filter_reasons = Counter()
+    pending_metadata_count = 0
     deferred_grant_dates = []
+    pending_retry_ids = {
+        strip_fcc_id_hyphens(fcc_id)
+        for fcc_id in PendingFCCImport.objects.filter(
+            grantee_code=exact_grantee,
+            status=PendingFCCImport.Status.PENDING_METADATA,
+        ).values_list('fcc_id', flat=True)
+    } if exact_grantee else set()
     attached_reports = 0
     synced_oet_docs = 0
     brand_cache = {}
@@ -5511,6 +5805,7 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             grant_date_cutoff is not None
             and record_grant_date is not None
             and record_grant_date < grant_date_cutoff
+            and strip_fcc_id_hyphens(fcc_id) not in pending_retry_ids
         ):
             skipped_before_cutoff += 1
             logger.debug(
@@ -5572,11 +5867,33 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                 validation.get('provided_brand_name', ''),
             )
 
-        radios_with_fcc, existing_radio = find_radio_import_matches(
+        (
+            radios_with_fcc,
+            existing_radio,
+            import_match_type,
+        ) = find_radio_import_matches(
             fcc_id,
             brand_val,
             product_code,
         )
+        if (
+            existing_radio
+            and not existing_radio.fcc_id
+            and import_match_type == 'model_alias'
+        ):
+            existing_radio.fcc_id = fcc_id
+            existing_radio.save(update_fields=['fcc_id'])
+            logger.info(
+                "FCC sync [FCC_ID_ASSIGNED_BY_ALIAS] source=fcc_api "
+                "query=%s radio_id=%s brand=%s model=%s fcc_id=%s "
+                "product_code=%s",
+                fcc_id_query,
+                existing_radio.id,
+                existing_radio.brand,
+                existing_radio.model,
+                fcc_id,
+                product_code,
+            )
 
         stale_radios = {}
         has_radio = False
@@ -5654,13 +5971,33 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
 
             stale_count = len(radios_with_fcc) + (1 if existing_radio else 0)
             for radio in radios_with_fcc:
-                synced_oet_docs += _sync_oet_documents_for_radio(radio, fcc_id, sec_metadata, force_reload=force_reload)
+                if defer_document_downloads:
+                    Radio.objects.filter(pk=radio.pk).update(
+                        oet_sync_status='not_checked',
+                    )
+                else:
+                    synced_oet_docs += _sync_oet_documents_for_radio(
+                        radio,
+                        fcc_id,
+                        sec_metadata,
+                        force_reload=force_reload,
+                    )
                 _assign_service_types_from_rule_parts(
                     radio, sec_metadata.get('rule_parts', []),
                 )
                 _stamp_lookup_timestamp(radio, lookup_started_at)
             if existing_radio:
-                synced_oet_docs += _sync_oet_documents_for_radio(existing_radio, fcc_id, sec_metadata, force_reload=force_reload)
+                if defer_document_downloads:
+                    Radio.objects.filter(pk=existing_radio.pk).update(
+                        oet_sync_status='not_checked',
+                    )
+                else:
+                    synced_oet_docs += _sync_oet_documents_for_radio(
+                        existing_radio,
+                        fcc_id,
+                        sec_metadata,
+                        force_reload=force_reload,
+                    )
                 _assign_service_types_from_rule_parts(
                     existing_radio, sec_metadata.get('rule_parts', []),
                 )
@@ -5807,17 +6144,118 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
         # for a later sync when the FCC site is reachable.  Existing radios
         # are intentionally not stamped so they are retried next time.
         if _metadata_is_empty(sec_metadata):
+            known_oet_urls = list({
+                radio.oet_page_url
+                for radio in radios_with_fcc
+                if radio.oet_page_url
+            })
+            if existing_radio and existing_radio.oet_page_url:
+                known_oet_urls.append(existing_radio.oet_page_url)
+            if known_oet_urls:
+                oet_sync_before = synced_oet_docs
+                playwright_was_down = _fcc_playwright_down
+                if playwright_was_down:
+                    logger.info(
+                        "FCC OET known-URL recovery retry fcc_id=%s "
+                        "url_count=%s",
+                        fcc_id,
+                        len(set(known_oet_urls)),
+                    )
+                    _fcc_playwright_down = False
+                recovered_documents = []
+                try:
+                    recovered_documents = _fetch_oet_documents_from_html(
+                        fcc_id,
+                        candidate_urls=known_oet_urls,
+                    )
+                finally:
+                    if playwright_was_down and not recovered_documents:
+                        _fcc_playwright_down = True
+                if recovered_documents:
+                    sec_metadata['oet_documents'] = recovered_documents
+                    sec_metadata['record_count'] = len(recovered_documents)
+                    for radio in radios_with_fcc:
+                        if not defer_document_downloads:
+                            synced_oet_docs += _sync_oet_documents_for_radio(
+                                radio,
+                                fcc_id,
+                                sec_metadata,
+                                force_reload=force_reload,
+                            )
+                        else:
+                            Radio.objects.filter(pk=radio.pk).update(
+                                oet_sync_status='not_checked',
+                            )
+                    if existing_radio:
+                        if defer_document_downloads:
+                            Radio.objects.filter(pk=existing_radio.pk).update(
+                                oet_sync_status='not_checked',
+                            )
+                        else:
+                            synced_oet_docs += _sync_oet_documents_for_radio(
+                                existing_radio,
+                                fcc_id,
+                                sec_metadata,
+                                force_reload=force_reload,
+                            )
+                    logger.info(
+                        "FCC OET outage recovery source=fcc_api "
+                        "fcc_id=%s known_url_count=%s document_count=%s "
+                        "synced=%s",
+                        fcc_id,
+                        len(set(known_oet_urls)),
+                        len(recovered_documents),
+                        synced_oet_docs,
+                    )
+                    if synced_oet_docs > oet_sync_before:
+                        count_updated += 1
+        if _metadata_is_empty(sec_metadata):
             skipped_empty_metadata += 1
+            pending_metadata_count += 1
             deferred_grant_dates.append(record_grant_date)
+            if not dry_run:
+                _mark_pending_fcc_import(
+                    fcc_id,
+                    grantee_code,
+                    res.get('grantee', ''),
+                    record_grant_date,
+                    'empty_secondary_metadata',
+                )
             logger.warning(
-                "FCC ingest skipped record source=fcc_api query=%s "
-                "fcc_id=%s reason=empty_secondary_metadata "
+                "FCC sync [PENDING_METADATA] source=fcc_api query=%s "
+                "fcc_id=%s grantee_id=%s reason=empty_secondary_metadata "
                 "record_count=%s rule_parts=%s primary_purpose=%s",
                 fcc_id_query,
                 fcc_id,
+                grantee_code,
                 sec_metadata.get('record_count', 0),
                 sec_metadata.get('rule_parts', []),
                 res.get('applicationPurpose', ''),
+            )
+            continue
+        if (
+            not sec_metadata.get('original_equipment_rows')
+            and not sec_metadata.get('rule_parts')
+        ):
+            skipped_empty_metadata += 1
+            pending_metadata_count += 1
+            deferred_grant_dates.append(record_grant_date)
+            if not dry_run:
+                _mark_pending_fcc_import(
+                    fcc_id,
+                    grantee_code,
+                    res.get('grantee', ''),
+                    record_grant_date,
+                    'documents_recovered_without_technical_metadata',
+                )
+            logger.info(
+                "FCC sync [PENDING_METADATA] source=fcc_api query=%s "
+                "fcc_id=%s grantee_id=%s reason=documents_recovered_"
+                "without_technical_metadata document_count=%s",
+                fcc_id_query,
+                fcc_id,
+                grantee_code,
+                len(sec_metadata.get('oet_documents', [])),
             )
             continue
 
@@ -5857,6 +6295,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             )
             if key_fob_signals:
                 skipped_key_fob += 1
+                if not dry_run:
+                    _resolve_pending_fcc_import(
+                        fcc_id,
+                        PendingFCCImport.Status.FILTERED,
+                        ','.join(key_fob_signals),
+                    )
                 messages.append(
                     f"Skipped {fcc_id}: key fob / remote / TPMS "
                     f"signals ({', '.join(key_fob_signals)})."
@@ -5874,6 +6318,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             skipped_filter_reasons.update(
                 frequency_decision.ignore_reasons,
             )
+            if not dry_run:
+                _resolve_pending_fcc_import(
+                    fcc_id,
+                    PendingFCCImport.Status.FILTERED,
+                    ','.join(frequency_decision.ignore_reasons),
+                )
             # Missing ranges from a real FCC record are not definitive when
             # the source fetch may have been incomplete; keep it in the next
             # incremental window.
@@ -5940,9 +6390,17 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     should_skip, _ = stale_radios.get(radio.id, (False, None))
                     if should_skip:
                         continue
-                    synced_oet_docs += _sync_oet_documents_for_radio(
-                        radio, fcc_id, sec_metadata, force_reload=force_reload,
-                    )
+                    if defer_document_downloads:
+                        Radio.objects.filter(pk=radio.pk).update(
+                            oet_sync_status='not_checked',
+                        )
+                    else:
+                        synced_oet_docs += _sync_oet_documents_for_radio(
+                            radio,
+                            fcc_id,
+                            sec_metadata,
+                            force_reload=force_reload,
+                        )
                     _assign_service_types_from_rule_parts(
                         radio, sec_metadata.get('rule_parts', []),
                     )
@@ -6100,6 +6558,11 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     ))
                     radio.save()
                     count_updated += 1
+                    if not dry_run:
+                        _resolve_pending_fcc_import(
+                            fcc_id,
+                            PendingFCCImport.Status.UPDATED,
+                        )
                     logger.info(
                         (
                             'FCC sync [DUPLICATE_UPDATED] source=fcc_api query=%s'
@@ -6122,6 +6585,11 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                                 (radio.allowlist_terms or []) + stored_terms,
                             )),
                         )
+                    if not dry_run:
+                        _resolve_pending_fcc_import(
+                            fcc_id,
+                            PendingFCCImport.Status.UPDATED,
+                        )
                     logger.info(
                         "FCC sync [DUPLICATE_UNCHANGED] source=fcc_api "
                         "query=%s radio_id=%s brand=%s model=%s fcc_id=%s "
@@ -6134,8 +6602,23 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                         grantee_code,
                         validation.get('status', ''),
                     )
-                attached_reports += _attach_test_reports_to_radio(radio, fcc_id, sec_metadata, force_reload=force_reload)
-                synced_oet_docs += _sync_oet_documents_for_radio(radio, fcc_id, sec_metadata, force_reload=force_reload)
+                attached_reports += _attach_test_reports_to_radio(
+                    radio,
+                    fcc_id,
+                    sec_metadata,
+                    force_reload=force_reload,
+                )
+                if defer_document_downloads:
+                    Radio.objects.filter(pk=radio.pk).update(
+                        oet_sync_status='not_checked',
+                    )
+                else:
+                    synced_oet_docs += _sync_oet_documents_for_radio(
+                        radio,
+                        fcc_id,
+                        sec_metadata,
+                        force_reload=force_reload,
+                    )
                 # Sync RadioCertification records with per-grant detail
                 _sync_radio_certifications(radio, fcc_id, sec_metadata)
                 # Auto-assign service types from FCC API rule_parts
@@ -6222,6 +6705,11 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                 ))
                 existing_radio.save()
                 count_updated += 1
+                if not dry_run:
+                    _resolve_pending_fcc_import(
+                        fcc_id,
+                        PendingFCCImport.Status.UPDATED,
+                    )
                 logger.info(
                     "FCC sync [DUPLICATE_UPDATED] source=fcc_api query=%s "
                     "action=update_by_brand_model radio_id=%s brand=%s "
@@ -6232,7 +6720,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     existing_radio.grant_date,
                 )
                 attached_reports += _attach_test_reports_to_radio(existing_radio, fcc_id, sec_metadata, force_reload=force_reload)
-                synced_oet_docs += _sync_oet_documents_for_radio(existing_radio, fcc_id, sec_metadata, force_reload=force_reload)
+                if defer_document_downloads:
+                    Radio.objects.filter(pk=existing_radio.pk).update(
+                        oet_sync_status='not_checked',
+                    )
+                else:
+                    synced_oet_docs += _sync_oet_documents_for_radio(existing_radio, fcc_id, sec_metadata, force_reload=force_reload)
                 _sync_radio_certifications(existing_radio, fcc_id, sec_metadata)
                 _assign_service_types_from_rule_parts(
                     existing_radio, sec_metadata.get('rule_parts', []),
@@ -6259,6 +6752,11 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                         fcc_id_query, created_radio.id, brand_val, product_code, fcc_id,
                     )
                 count_added += 1
+                if not dry_run:
+                    _resolve_pending_fcc_import(
+                        fcc_id,
+                        PendingFCCImport.Status.IMPORTED,
+                    )
                 logger.info(
                     (
                         'FCC sync [NEW] source=fcc_api query=%s action=create'
@@ -6271,7 +6769,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     )
                 )
                 attached_reports += _attach_test_reports_to_radio(created_radio, fcc_id, sec_metadata, force_reload=force_reload)
-                synced_oet_docs += _sync_oet_documents_for_radio(created_radio, fcc_id, sec_metadata, force_reload=force_reload)
+                if defer_document_downloads:
+                    Radio.objects.filter(pk=created_radio.pk).update(
+                        oet_sync_status='not_checked',
+                    )
+                else:
+                    synced_oet_docs += _sync_oet_documents_for_radio(created_radio, fcc_id, sec_metadata, force_reload=force_reload)
                 _sync_radio_certifications(created_radio, fcc_id, sec_metadata)
                 _assign_service_types_from_rule_parts(
                     created_radio, sec_metadata.get('rule_parts', []),
@@ -6303,7 +6806,8 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
     if skipped_empty_metadata:
         messages.append(
             f"Skipped {skipped_empty_metadata} record(s) with no FCC metadata "
-            f"(FCC site likely unreachable — retry later)."
+            f"(FCC site likely unreachable — queued for retry; "
+            f"{pending_metadata_count} pending)."
         )
     if skipped_stale:
         messages.append(
@@ -6322,7 +6826,7 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
     if can_stamp_grantee:
         _stamp_grantee_sync(exact_grantee, synced_through, deferred_grant_dates)
     logger.info(
-        "FCC sync completed query=%s added=%s updated=%s exact_grantee=%s skipped_before_cutoff=%s skipped_non_exact=%s skipped_non_radio=%s skipped_filter_reasons=%s skipped_denylist=%s skipped_ignored_rule_part=%s skipped_key_fob=%s skipped_empty_metadata=%s skipped_stale_lookup=%s attached_test_reports=%s synced_oet_documents=%s",
+        "FCC sync completed query=%s added=%s updated=%s exact_grantee=%s skipped_before_cutoff=%s skipped_non_exact=%s skipped_non_radio=%s skipped_filter_reasons=%s skipped_denylist=%s skipped_ignored_rule_part=%s skipped_key_fob=%s skipped_empty_metadata=%s pending_metadata=%s skipped_stale_lookup=%s attached_test_reports=%s synced_oet_documents=%s",
         fcc_id_query,
         count_added,
         count_updated,
@@ -6335,6 +6839,7 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
         skipped_ignored_rule_part,
         skipped_key_fob,
         skipped_empty_metadata,
+        pending_metadata_count,
         skipped_stale,
         attached_reports,
         synced_oet_docs,

@@ -45,6 +45,7 @@ from .fcc_id_utils import (
     strip_fcc_id_hyphens,
 )
 from .fcc_utils import fetch_and_sync_fcc_id
+from .fcc_utils import sync_radio_oet_documents
 from .forms import (
     RadioForm, RadioSearchForm, BrandForm, ManufacturerForm, RadioImageFormSet,
     RadioCertificationFormSet,
@@ -55,9 +56,15 @@ from .image_utils import ingest_radio_image
 from .models import (
     Radio, Brand, RadioManual, RadioFirmware, Manufacturer, FCCSyncState,
     IgnoredGrantee, SyncSkippedGrantee, RadioFCCTestReport, RadioOETDocument,
-    RadioImage, UserProfile, YouTubeRefreshLog, delete_brand_and_related,
+    FCCReconciliationCandidate, RadioAlias, RadioImage, UserProfile,
+    YouTubeRefreshLog, delete_brand_and_related, normalize_grantee_code,
 )
 from .nodal_graph import build_nodal_graph_data
+from .radio_identity import (
+    find_radio_alias_matches,
+    normalize_radio_identity,
+)
+from .fcc_reconciliation import apply_reconciliation
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +187,42 @@ def _actor_label(request):
     if user and user.is_authenticated:
         return str(user)
     return 'anonymous'
+
+
+def radio_suggestions_view(request):
+    query = (request.GET.get('q') or '').strip()
+    if len(query) < 2:
+        return JsonResponse({'suggestions': []})
+    normalized = normalize_radio_identity(query)
+    rows = RadioAlias.objects.filter(
+        is_active=True,
+        normalized_alias__contains=normalized,
+    ).select_related('radio').order_by('normalized_alias')[:100]
+    suggestions = []
+    seen = set()
+    for alias in rows:
+        label = f"{alias.radio.brand} {alias.radio.model}"
+        key = (alias.radio_id, label)
+        if key in seen:
+            continue
+        seen.add(key)
+        alias_key = alias.normalized_alias
+        rank = (
+            0 if alias_key == normalized
+            else 1 if alias_key.startswith(normalized)
+            else 2
+        )
+        suggestions.append({
+            'label': label,
+            'value': alias.radio.model,
+            'fcc_id': alias.radio.fcc_id,
+            'rank': rank,
+            'radio_id': alias.radio_id,
+        })
+        if len(suggestions) >= 10:
+            break
+    suggestions.sort(key=lambda item: (item['rank'], item['label'].lower()))
+    return JsonResponse({'suggestions': suggestions})
 
 
 def _run_sync_fcc(fcc_id):
@@ -704,6 +747,36 @@ def sync_brand_fcc_view(request, pk):
             f"No FCC grantee code is assigned to '{brand.name}'.",
         )
         return redirect('brand_detail', pk=pk)
+    if request.POST.get('documents_only') == '1':
+        radios = Radio.objects.filter(
+            fcc_id__isnull=False,
+        ).exclude(fcc_id='')
+        brand_keys = {
+            brand.name.lower(),
+            (brand.alias or '').lower(),
+            (brand.full_name or '').lower(),
+        }
+        radios = [
+            radio for radio in radios
+            if split_fcc_id(radio.fcc_id)[0] == grantee_code
+            or radio.brand.lower() in brand_keys
+        ]
+        for radio in radios:
+            Radio.objects.filter(pk=radio.pk).update(
+                oet_sync_status='queued',
+                oet_documents_failure_reason='',
+            )
+        threading.Thread(
+            target=_run_sync_grantee_documents,
+            args=([radio.pk for radio in radios],),
+            daemon=True,
+        ).start()
+        messages.info(
+            request,
+            f"Document-only sync queued for {len(radios)} radio(s) "
+            f"under grantee {grantee_code}.",
+        )
+        return redirect('brand_detail', pk=pk)
 
     logger.info(
         "User action sync_brand_fcc submit actor=%s brand_id=%s grantee=%s",
@@ -727,6 +800,64 @@ def sync_brand_fcc_view(request, pk):
         f"FCC refresh for grantee '{grantee_code}' started in the background.",
     )
     return redirect('brand_detail', pk=pk)
+
+
+def _run_sync_grantee_documents(radio_ids):
+    from django.db import close_old_connections
+
+    close_old_connections()
+    try:
+        for radio in Radio.objects.filter(pk__in=radio_ids):
+            sync_radio_oet_documents(radio, force_reload=True)
+    finally:
+        close_old_connections()
+
+
+@staff_required
+def force_grantee_oet_documents_view(request):
+    if request.method != 'POST':
+        return redirect('maintenance')
+    grantee_code = normalize_grantee_code(
+        request.POST.get('grantee_code', ''),
+    )
+    if not grantee_code:
+        messages.error(request, 'Enter a valid FCC grantee code.')
+        return redirect('maintenance')
+    radio_ids = list(
+        Radio.objects.exclude(fcc_id='').exclude(fcc_id__isnull=True)
+        .values_list('id', 'fcc_id')
+    )
+    selected_ids = [
+        radio_id for radio_id, fcc_id in radio_ids
+        if split_fcc_id(fcc_id)[0] == grantee_code
+    ]
+    if not selected_ids:
+        messages.warning(
+            request,
+            f"No radios found for grantee {grantee_code}.",
+        )
+        return redirect('maintenance')
+    Radio.objects.filter(pk__in=selected_ids).update(
+        oet_sync_status='queued',
+        oet_documents_failure_reason='',
+    )
+    threading.Thread(
+        target=_run_sync_grantee_documents,
+        args=(selected_ids,),
+        daemon=True,
+    ).start()
+    logger.info(
+        "User action force_grantee_oet actor=%s grantee=%s radio_count=%s",
+        _actor_label(request),
+        grantee_code,
+        len(selected_ids),
+    )
+    messages.info(
+        request,
+        f"Queued forced OET document download for {len(selected_ids)} "
+        f"radio(s) under grantee {grantee_code}.",
+    )
+    return redirect('maintenance')
 
 
 class RadioListView(ListView):
@@ -850,6 +981,19 @@ class RadioDetailView(DetailView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         radio = context.get('radio')
+        if (
+            radio.fcc_id
+            and radio.oet_sync_status == 'not_checked'
+        ):
+            Radio.objects.filter(pk=radio.pk).update(
+                oet_sync_status='queued',
+            )
+            threading.Thread(
+                target=self._lazy_sync_oet_documents,
+                args=(radio.pk,),
+                daemon=True,
+            ).start()
+            radio.oet_sync_status = 'queued'
         fcc_id = (getattr(radio, 'fcc_id', None) or '').strip().upper()
         brand_match = (
             Brand.objects.filter(name__iexact=radio.brand)
@@ -925,6 +1069,17 @@ class RadioDetailView(DetailView):
         context['comment_form'] = RadioCommentForm()
 
         return context
+
+    @staticmethod
+    def _lazy_sync_oet_documents(radio_id):
+        from django.db import close_old_connections
+
+        close_old_connections()
+        try:
+            radio = Radio.objects.get(pk=radio_id)
+            sync_radio_oet_documents(radio)
+        finally:
+            close_old_connections()
 
 
 class RadioCreateView(StaffRequiredMixin, CreateView):
@@ -2006,6 +2161,7 @@ def dashboard_view(request):
     return render(request, 'radios/dashboard.html', context)
 
 
+@staff_required
 def fcc_lookup_view(request):
     """AJAX view: look up an FCC ID or grantee code via the FCC API (read-only)."""
     query = request.GET.get('q', '').strip()
@@ -2064,7 +2220,130 @@ def fcc_lookup_view(request):
         for rec, src in zip(summary['records'], records):
             rec['grantee'] = src.get('grantee', '')
 
+    local_radios = {
+        strip_fcc_id_hyphens(fcc_id): {
+            'radio_id': radio_id,
+            'brand': brand,
+            'model': model,
+        }
+        for radio_id, fcc_id, brand, model in Radio.objects.exclude(
+            fcc_id='',
+        ).exclude(
+            fcc_id__isnull=True,
+        ).values_list('id', 'fcc_id', 'brand', 'model')
+        if strip_fcc_id_hyphens(fcc_id)
+    }
+    for record in summary['records']:
+        fcc_id = record.get('FCCId', '')
+        match = local_radios.get(
+            strip_fcc_id_hyphens(fcc_id),
+        )
+        match_type = 'exact_fcc_id' if match else ''
+        if not match:
+            alias_matches, alias_match_type = find_radio_alias_matches(
+                fcc_id,
+                '',
+                split_fcc_id(fcc_id)[1],
+            )
+            if len(alias_matches) == 1:
+                alias_radio = alias_matches[0]
+                match = {
+                    'radio_id': alias_radio.id,
+                    'brand': alias_radio.brand,
+                    'model': alias_radio.model,
+                }
+                match_type = 'model_alias'
+            elif alias_match_type == 'ambiguous':
+                record['matchType'] = 'ambiguous_alias'
+        record['databaseStatus'] = (
+            'PRESENT_ALIAS'
+            if match_type == 'model_alias'
+            else 'PRESENT'
+            if match
+            else 'MISSING'
+        )
+        record['matchType'] = record.get('matchType', match_type)
+        record['radioId'] = match['radio_id'] if match else None
+        record['databaseBrand'] = match['brand'] if match else ''
+        record['databaseModel'] = match['model'] if match else ''
+
+    summary['present_count'] = sum(
+        record['databaseStatus'] == 'PRESENT'
+        for record in summary['records']
+    )
+    summary['missing_count'] = summary['record_count'] - summary['present_count']
+
     return JsonResponse(summary)
+
+
+@staff_required
+def fcc_reconciliation_view(request):
+    if request.method != 'POST':
+        logger.info(
+            "FCC reconciliation load actor=%s",
+            _actor_label(request),
+        )
+        candidates = FCCReconciliationCandidate.objects.select_related(
+            'radio',
+            'conflict_radio',
+        ).exclude(
+            status__in=[
+                FCCReconciliationCandidate.Status.APPLIED,
+                FCCReconciliationCandidate.Status.REJECTED,
+            ],
+        ).order_by(
+            'status',
+            'confidence',
+            'radio__brand',
+            'radio__model',
+        )[:100]
+        return JsonResponse({
+            'count': len(candidates),
+            'candidates': [
+                {
+                    'id': candidate.id,
+                    'radio_id': candidate.radio_id,
+                    'brand': candidate.radio.brand,
+                    'model': candidate.radio.model,
+                    'fcc_id': candidate.fcc_id,
+                    'grantee_code': candidate.grantee_code,
+                    'product_code': candidate.product_code,
+                    'match_type': candidate.match_type,
+                    'confidence': candidate.confidence,
+                    'status': candidate.status,
+                    'reason': candidate.reason,
+                    'conflict_radio_id': candidate.conflict_radio_id,
+                    'conflict_brand': (
+                        candidate.conflict_radio.brand
+                        if candidate.conflict_radio else ''
+                    ),
+                    'conflict_model': (
+                        candidate.conflict_radio.model
+                        if candidate.conflict_radio else ''
+                    ),
+                }
+                for candidate in candidates
+            ],
+        })
+
+    candidate_ids = request.POST.getlist('candidate_ids')
+    logger.info(
+        "FCC reconciliation apply actor=%s candidate_count=%s",
+        _actor_label(request),
+        len(candidate_ids),
+    )
+    candidates = FCCReconciliationCandidate.objects.filter(
+        id__in=candidate_ids,
+    )
+    results = []
+    for candidate in candidates:
+        applied, message = apply_reconciliation(candidate, request.user)
+        results.append({
+            'id': candidate.id,
+            'applied': applied,
+            'message': message,
+        })
+    return JsonResponse({'results': results})
 
 
 @staff_required

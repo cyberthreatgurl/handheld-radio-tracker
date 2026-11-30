@@ -9,6 +9,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 from radios.models import Radio, RadioCertification
+from radios.fcc_import_service import mark_database_duplicate_outcomes
 
 
 class GranteeXmlImportTest(TestCase):
@@ -245,3 +246,21 @@ class GranteeXmlImportTest(TestCase):
             fetch_redirect_response=False,
         )
         self.assertFalse(Radio.objects.exists())
+
+    def test_preview_marks_scoped_model_alias_as_duplicate(self):
+        Radio.objects.create(
+            brand='Baofeng',
+            model='UV-5RH',
+            fcc_id='2AJGM-UV-5RH',
+        )
+        candidates = [{
+            'fcc_id': '2AJGM-5RH',
+            'grantee_code': '2AJGM',
+            'brand': 'Baofeng',
+            'model': '5RH',
+        }]
+
+        marked = mark_database_duplicate_outcomes(candidates)
+
+        self.assertEqual(marked[0]['database_outcome'], 'DUPLICATE')
+        self.assertEqual(marked[0]['database_duplicate_by'], 'model_alias')

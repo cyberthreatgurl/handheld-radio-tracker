@@ -1,0 +1,70 @@
+<script>
+(function() {
+    function setupAutocomplete(input) {
+        if (!input) return;
+        var holder = input.parentElement.querySelector('[data-radio-suggestions-for]');
+        if (!holder) {
+            holder = document.createElement('div');
+            holder.className = 'relative';
+            input.insertAdjacentElement('afterend', holder);
+        }
+        var timer = null;
+        var request = null;
+        input.setAttribute('aria-autocomplete', 'list');
+        input.setAttribute('aria-expanded', 'false');
+
+        function hide() {
+            holder.innerHTML = '';
+            input.setAttribute('aria-expanded', 'false');
+        }
+
+        input.addEventListener('input', function() {
+            clearTimeout(timer);
+            if (request) request.abort();
+            timer = setTimeout(function() {
+                var q = input.value.trim();
+                if (q.length < 2) { hide(); return; }
+                var controller = new AbortController();
+                request = controller;
+                fetch('{% url "radio_suggestions" %}?q=' + encodeURIComponent(q), {
+                    signal: controller.signal
+                })
+                .then(function(response) { return response.json(); })
+                .then(function(data) {
+                    var list = document.createElement('div');
+                    list.className = 'absolute z-30 mt-1 w-full max-h-64 overflow-auto rounded-md bg-white shadow-lg border border-gray-200';
+                    list.setAttribute('role', 'listbox');
+                    (data.suggestions || []).forEach(function(item) {
+                        var option = document.createElement('button');
+                        option.type = 'button';
+                        option.className = 'block w-full px-3 py-2 text-left text-sm hover:bg-indigo-50';
+                        option.setAttribute('role', 'option');
+                        option.textContent = item.label + (item.fcc_id ? ' · ' + item.fcc_id : '');
+                        option.addEventListener('click', function() {
+                            input.value = item.value;
+                            hide();
+                            input.form && input.form.requestSubmit();
+                        });
+                        list.appendChild(option);
+                    });
+                    holder.innerHTML = '';
+                    if (list.children.length) {
+                        holder.appendChild(list);
+                        input.setAttribute('aria-expanded', 'true');
+                    }
+                })
+                .catch(function(error) {
+                    if (error.name !== 'AbortError') hide();
+                });
+            }, 200);
+        });
+        input.addEventListener('keydown', function(event) {
+            if (event.key === 'Escape') hide();
+        });
+        input.addEventListener('blur', function() {
+            setTimeout(hide, 150);
+        });
+    }
+    document.querySelectorAll('[data-radio-autocomplete="true"], [data-radio-autocomplete]').forEach(setupAutocomplete);
+})();
+</script>

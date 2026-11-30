@@ -376,6 +376,36 @@ frequency classifier and groups all grant rows belonging to an FCC ID before
 deciding whether to import it. A mixed grant containing ignored rows plus at
 least one amateur, GMRS/FRS, MURS, CB, or business/LMR range is retained.
 
+When the FCC primary list discovers an FCC ID but GenericSearch/OET metadata
+is temporarily unavailable, the ID is stored in the **Pending FCC Imports**
+admin view. Pending IDs are retried on later grantee syncs even after their
+grant date is older than the normal incremental cutoff, and resolve to
+imported, updated, or filtered once metadata is available.
+
+### Radio identity search and aliases
+
+Radio model search is punctuation-insensitive and provides debounced
+autocomplete suggestions. Import and FCC Lookup deduplication use scoped radio
+aliases so `UV-5RH` can safely match an FCC product code such as `5RH` within
+the same grantee. Ambiguous aliases are not automatically selected.
+
+Alias candidates are reviewable in Django admin. Run
+`python manage.py audit_radio_aliases` for a read-only report of normalized
+identity collisions before merging or curating aliases.
+
+To reconcile radios that were created before their FCC IDs were known, first
+preview candidates for one grantee or all known grantees:
+
+```bash
+python manage.py reconcile_radio_fcc_ids --grantee 2AJGM
+python manage.py reconcile_radio_fcc_ids
+```
+
+Add `--persist` to store review candidates without assigning FCC IDs. Apply
+selected candidates from the maintenance-page **FCC ID Reconciliation
+Review** panel; application runs the normal FCC enrichment flow with existing
+manual values preserved.
+
 `python manage.py audit_oet_sync`
 
 - Audit OET coverage for FCC IDs or grantees.

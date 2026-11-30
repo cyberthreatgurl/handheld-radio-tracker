@@ -13,6 +13,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 from ..models import Radio
+from ..radio_identity import find_radio_alias_matches
 from ..views import (
     _parse_search_tokens,
     _search_queryset,
@@ -93,3 +94,61 @@ class RadioSearchViewTest(TestCase):
         self.assertEqual(response.status_code, 200)
         models = {radio.model for radio in response.context['radios']}
         self.assertEqual(models, {'A-P8000'})
+
+
+class RadioAliasIdentityTest(TestCase):
+    def test_alias_variants_match_within_grantee(self):
+        radio = Radio.objects.create(
+            brand='Baofeng',
+            model='UV-5RH',
+            fcc_id='2AJGM-UV-5RH',
+        )
+
+        matches, match_type = find_radio_alias_matches(
+            '2AJGM-5RH',
+            'Baofeng',
+            '5RH',
+        )
+
+        self.assertEqual(match_type, 'model_alias')
+        self.assertEqual([item.id for item in matches], [radio.id])
+
+    def test_alias_match_is_safe_for_different_grantees(self):
+        Radio.objects.create(
+            brand='Baofeng',
+            model='UV-5RH',
+            fcc_id='2AJGM-UV-5RH',
+        )
+
+        matches, match_type = find_radio_alias_matches(
+            'WVT-5RH',
+            'Wouxun',
+            '5RH',
+        )
+
+        self.assertEqual(matches, [])
+        self.assertEqual(match_type, 'none')
+
+
+class RadioSuggestionViewTest(TestCase):
+    def test_suggestions_rank_exact_normalized_prefix_first(self):
+        exact = Radio.objects.create(
+            brand='Baofeng',
+            model='UV-K5',
+            fcc_id='',
+        )
+        prefix = Radio.objects.create(
+            brand='Baofeng',
+            model='UV-K58',
+            fcc_id='',
+        )
+        response = self.client.get(
+            reverse('radio_suggestions'),
+            {'q': 'UVK5'},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        suggestions = response.json()['suggestions']
+        self.assertEqual(suggestions[0]['radio_id'], exact.id)
+        self.assertEqual(suggestions[0]['rank'], 0)
+        self.assertEqual(suggestions[1]['radio_id'], prefix.id)

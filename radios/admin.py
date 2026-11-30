@@ -4,6 +4,7 @@ from .models import (
     RadioManual, RadioFCCTestReport, RadioOETDocument, RadioFirmware,
     Manufacturer, IgnoredGrantee, SyncSkippedGrantee, FCCSyncState,
     GranteeSyncState, MembershipPlan, RadioComment, UserProfile,
+    FCCReconciliationCandidate, PendingFCCImport, RadioAlias,
     delete_brand_and_related,
 )
 
@@ -109,6 +110,58 @@ class GranteeSyncStateAdmin(admin.ModelAdmin):
     list_display = ['grantee_code', 'last_synced_at']
     search_fields = ['grantee_code']
     ordering = ['grantee_code']
+
+
+@admin.register(PendingFCCImport)
+class PendingFCCImportAdmin(admin.ModelAdmin):
+    list_display = [
+        'fcc_id',
+        'grantee_code',
+        'grant_date',
+        'status',
+        'retry_count',
+        'last_attempt_at',
+        'resolved_at',
+    ]
+    list_filter = ['status', 'grantee_code']
+    search_fields = ['fcc_id', 'grantee_code', 'grantee_name']
+    readonly_fields = ['discovered_at', 'updated_at', 'resolved_at']
+    ordering = ['status', '-grant_date']
+
+
+@admin.register(RadioAlias)
+class RadioAliasAdmin(admin.ModelAdmin):
+    list_display = [
+        'alias',
+        'radio',
+        'grantee_code',
+        'source',
+        'is_active',
+    ]
+    list_filter = ['source', 'is_active', 'grantee_code']
+    search_fields = [
+        'alias',
+        'normalized_alias',
+        'grantee_code',
+        'radio__brand',
+        'radio__model',
+        'radio__fcc_id',
+    ]
+
+
+@admin.register(FCCReconciliationCandidate)
+class FCCReconciliationCandidateAdmin(admin.ModelAdmin):
+    list_display = [
+        'fcc_id',
+        'radio',
+        'grantee_code',
+        'confidence',
+        'match_type',
+        'status',
+        'reviewed_at',
+    ]
+    list_filter = ['status', 'confidence', 'grantee_code']
+    search_fields = ['fcc_id', 'radio__brand', 'radio__model', 'reason']
 
 
 @admin.register(SyncSkippedGrantee)

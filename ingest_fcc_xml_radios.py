@@ -88,7 +88,7 @@ def ingest_radios(radios):
     count = 0
     skipped_existing = 0
     for radio_data in radios:
-        fcc_matches, existing = find_radio_import_matches(
+        fcc_matches, existing, _match_type = find_radio_import_matches(
             radio_data['fcc_id'],
             radio_data['brand'],
             radio_data['model'],

@@ -22,6 +22,7 @@ from .views_accounts import (
 )
 
 urlpatterns = [
+    path('search-suggestions/', views.radio_suggestions_view, name='radio_suggestions'),
     path('', views.dashboard_view, name='dashboard'),
     path('radios/', views.RadioListView.as_view(), name='radio_list'),
     path('radios/add/', views.RadioCreateView.as_view(), name='radio_add'),
@@ -67,11 +68,13 @@ urlpatterns = [
     path('sync-fcc/', views.sync_fcc_view, name='sync_fcc_id'),
     path('sync-all-grantees/', views.sync_all_grantees_view, name='sync_all_grantees'),
     path('sync-progress/', views.sync_progress_view, name='sync_progress'),
+    path('force-grantee-oet/', views.force_grantee_oet_documents_view, name='force_grantee_oet'),
     path('processing-logs/', views.processing_logs_view, name='processing_logs'),
     path('nodal-visualization/', views.nodal_visualization_view, name='nodal_visualization'),
     path('maintenance/', views.maintenance_view, name='maintenance'),
     path('fcc-lookup/', views.fcc_lookup_view, name='fcc_lookup'),
     path('fcc-validate-fccids/', views.fcc_validate_fccids_view, name='fcc_validate_fccids'),
+    path('fcc-reconciliation/', views.fcc_reconciliation_view, name='fcc_reconciliation'),
 
     path('brands/', views.BrandListView.as_view(), name='brand_list'),
     path('brands/bulk-delete/', views.brand_bulk_delete_view, name='brand_bulk_delete'),

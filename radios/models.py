@@ -372,6 +372,25 @@ class Radio(models.Model):
         blank=True,
         help_text="FCC EAS OET exhibits page URL (auto-populated by FCC Update)",
     )
+    oet_sync_status = models.CharField(
+        max_length=24,
+        default='not_checked',
+        choices=[
+            ('not_checked', 'Not checked'),
+            ('queued', 'Queued'),
+            ('syncing', 'Syncing'),
+            ('complete', 'Complete'),
+            ('partial', 'Partial'),
+            ('rate_limited', 'Rate limited'),
+            ('failed', 'Failed'),
+        ],
+        db_index=True,
+    )
+    oet_documents_last_attempt_at = models.DateTimeField(null=True, blank=True)
+    oet_documents_last_success_at = models.DateTimeField(null=True, blank=True)
+    oet_documents_discovered_count = models.PositiveIntegerField(default=0)
+    oet_documents_downloaded_count = models.PositiveIntegerField(default=0)
+    oet_documents_failure_reason = models.TextField(blank=True)
     grant_date = models.DateField(
         null=True, blank=True,
         help_text="Date of FCC grant",
@@ -739,6 +758,54 @@ class Radio(models.Model):
         if self.brand:
             Brand.objects.get_or_create(name=self.brand)
 
+        from .radio_identity import sync_radio_aliases
+        sync_radio_aliases(self)
+
+
+class RadioAlias(models.Model):
+    """Reviewed identity key that links alternate names to one radio."""
+
+    class Source(models.TextChoices):
+        MODEL = 'model', 'Model'
+        FCC_PRODUCT = 'fcc_product', 'FCC product code'
+        PART_NUMBER = 'part_number', 'Part number'
+        MANUAL = 'manual', 'Manual'
+
+    radio = models.ForeignKey(
+        Radio,
+        on_delete=models.CASCADE,
+        related_name='aliases',
+    )
+    alias = models.CharField(max_length=200)
+    normalized_alias = models.CharField(max_length=200, db_index=True)
+    grantee_code = models.CharField(max_length=20, blank=True, db_index=True)
+    source = models.CharField(
+        max_length=20,
+        choices=Source.choices,
+        default=Source.MODEL,
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['alias']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['radio', 'normalized_alias', 'grantee_code'],
+                name='radio_alias_unique_per_radio_scope',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['normalized_alias', 'grantee_code'],
+                name='radio_alias_lookup_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.alias} -> {self.radio}"
+
 
 class YouTubeRefreshLog(models.Model):
     """One manual YouTube refresh request; used for the global daily cap."""
@@ -1077,7 +1144,8 @@ def delete_radios_and_related(radio_queryset):
     oet_count = RadioOETDocument.objects.filter(radio_id__in=radio_ids).delete()[0]
     firmware_count = RadioFirmware.objects.filter(radio_id__in=radio_ids).delete()[0]
     cert_count = RadioCertification.objects.filter(radio_id__in=radio_ids).delete()[0]
-    radio_count = radio_queryset.delete()[0]
+    radio_count = radio_queryset.count()
+    radio_queryset.delete()
 
     return {
         'radios_deleted': radio_count,
@@ -1187,6 +1255,107 @@ class GranteeSyncState(models.Model):
 
     def __str__(self):
         return f"{self.grantee_code}: {self.last_synced_at.strftime('%Y-%m-%d %H:%M UTC')}"
+
+
+class PendingFCCImport(models.Model):
+    """FCC ID discovered by primary sync but awaiting complete metadata."""
+
+    class Status(models.TextChoices):
+        PENDING_METADATA = 'pending_metadata', 'Pending metadata'
+        IMPORTED = 'imported', 'Imported'
+        UPDATED = 'updated', 'Updated'
+        FILTERED = 'filtered', 'Filtered'
+
+    fcc_id = models.CharField(max_length=50, unique=True, db_index=True)
+    grantee_code = models.CharField(max_length=20, db_index=True)
+    grantee_name = models.CharField(max_length=255, blank=True)
+    grant_date = models.DateField(null=True, blank=True)
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.PENDING_METADATA,
+        db_index=True,
+    )
+    failure_reason = models.TextField(blank=True)
+    filter_reasons = models.TextField(blank=True)
+    discovered_at = models.DateTimeField(auto_now_add=True)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    retry_count = models.PositiveIntegerField(default=0)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Pending FCC Import'
+        verbose_name_plural = 'Pending FCC Imports'
+        ordering = ['status', '-grant_date', 'fcc_id']
+        indexes = [
+            models.Index(
+                fields=['grantee_code', 'status'],
+                name='radio_pending_grant_status_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.fcc_id} ({self.status})"
+
+
+class FCCReconciliationCandidate(models.Model):
+    """Reviewable proposal linking an FCC ID to an existing radio."""
+
+    class Status(models.TextChoices):
+        REVIEW = 'review', 'Review required'
+        APPROVED = 'approved', 'Approved'
+        APPLIED = 'applied', 'Applied'
+        REJECTED = 'rejected', 'Rejected'
+        CONFLICT = 'conflict', 'Conflict'
+        PENDING_METADATA = 'pending_metadata', 'Pending metadata'
+
+    radio = models.ForeignKey(
+        Radio,
+        on_delete=models.CASCADE,
+        related_name='fcc_reconciliation_candidates',
+    )
+    conflict_radio = models.ForeignKey(
+        Radio,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='fcc_reconciliation_conflicts',
+    )
+    fcc_id = models.CharField(max_length=50)
+    grantee_code = models.CharField(max_length=20, db_index=True)
+    product_code = models.CharField(max_length=200)
+    match_type = models.CharField(max_length=40)
+    confidence = models.CharField(max_length=20)
+    reason = models.TextField()
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.REVIEW,
+        db_index=True,
+    )
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    applied_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['radio', 'fcc_id'],
+                name='fcc_reconciliation_unique_radio_id',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.fcc_id} -> {self.radio}"
 
 
 # ---------------------------------------------------------------------------

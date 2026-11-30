@@ -9,13 +9,18 @@ from radios.fcc_id_utils import (
     strip_fcc_id_hyphens,
 )
 from radios.fcc_import_filter import classify_fcc_frequency_rows
-from radios.models import Radio
+from radios.models import Radio, RadioAlias
+from radios.radio_identity import (
+    find_radio_alias_matches,
+    normalize_radio_identity,
+    radio_identity_variants,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def find_radio_import_matches(fcc_id: str, brand: str, model: str):
-    """Return FCC-ID matches first, plus one brand/model fallback."""
+    """Return FCC-ID matches first, then scoped aliases and brand/model."""
     fcc_matches = list(
         Radio.objects.annotate(
             _fcc_stripped=fcc_id_stripped_expression('fcc_id'),
@@ -24,12 +29,32 @@ def find_radio_import_matches(fcc_id: str, brand: str, model: str):
         )
     )
     fallback = None
+    match_type = 'none'
     if not fcc_matches:
-        fallback = Radio.objects.filter(
-            brand=brand,
-            model=model,
-        ).first()
-    return fcc_matches, fallback
+        alias_matches, match_type = find_radio_alias_matches(
+            fcc_id,
+            brand,
+            model,
+        )
+        if len(alias_matches) == 1:
+            fallback = alias_matches[0]
+        elif match_type == 'none':
+            fallback = Radio.objects.filter(
+                brand=brand,
+                model=model,
+            ).first()
+            if fallback is not None:
+                match_type = 'brand_model'
+        elif match_type == 'ambiguous':
+            logger.warning(
+                "FCC import alias ambiguous fcc_id=%s brand=%s model=%s",
+                fcc_id,
+                brand,
+                model,
+            )
+    else:
+        match_type = 'fcc_id'
+    return fcc_matches, fallback, match_type
 
 
 def mark_database_duplicate_outcomes(candidates):
@@ -50,6 +75,14 @@ def mark_database_duplicate_outcomes(candidates):
         ((brand or '').lower(), (model or '').lower())
         for _fcc_id, brand, model in radios
     }
+    alias_index = {}
+    for alias in RadioAlias.objects.filter(
+        is_active=True,
+    ).values_list('normalized_alias', 'grantee_code', 'radio_id'):
+        alias_index.setdefault(
+            (alias[1], alias[0]),
+            set(),
+        ).add(alias[2])
     for candidate in candidates:
         fcc_duplicate = (
             strip_fcc_id_hyphens(candidate.get('fcc_id', ''))
@@ -59,12 +92,28 @@ def mark_database_duplicate_outcomes(candidates):
             (candidate.get('brand', '').lower(), candidate.get('model', '').lower())
             in known_brand_models
         )
+        alias_radio_ids = set()
+        for value in radio_identity_variants(candidate.get('model', '')):
+            key = normalize_radio_identity(value)
+            alias_radio_ids.update(
+                alias_index.get(
+                    (candidate.get('grantee_code', ''), key),
+                    (),
+                ),
+            )
+        alias_duplicate = len(alias_radio_ids) == 1
         candidate['database_outcome'] = (
-            'DUPLICATE' if fcc_duplicate or brand_model_duplicate else 'NEW'
+            'DUPLICATE'
+            if fcc_duplicate or brand_model_duplicate or alias_duplicate
+            else 'AMBIGUOUS'
+            if len(alias_radio_ids) > 1
+            else 'NEW'
         )
         candidate['database_duplicate_by'] = (
             'fcc_id'
             if fcc_duplicate
+            else 'model_alias'
+            if alias_duplicate
             else 'brand_model'
             if brand_model_duplicate
             else ''

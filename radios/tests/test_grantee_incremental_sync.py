@@ -1,6 +1,6 @@
 """Grantee-code FCC syncs only process grants dated since the last sync."""
 
-from datetime import datetime, timezone as dt_timezone
+from datetime import date, datetime, timezone as dt_timezone
 from unittest.mock import Mock, patch
 
 from django.test import TestCase
@@ -8,7 +8,13 @@ from django.utils import timezone
 
 from .. import fcc_utils
 from ..fcc_utils import fetch_and_sync_fcc_id
-from ..models import Brand, FCCSyncState, GranteeSyncState, Radio
+from ..models import (
+    Brand,
+    FCCSyncState,
+    GranteeSyncState,
+    PendingFCCImport,
+    Radio,
+)
 
 OLD_GRANT = '01/15/2020'
 NEW_GRANT = '06/10/2025'
@@ -117,6 +123,50 @@ class GranteeIncrementalSyncTest(TestCase):
 
         state = GranteeSyncState.objects.get(grantee_code='2ASNS')
         self.assertEqual(state.last_synced_at, _utc(2025, 6, 10))
+        pending = PendingFCCImport.objects.get(fcc_id='2ASNS-NEW1')
+        self.assertEqual(
+            pending.status,
+            PendingFCCImport.Status.PENDING_METADATA,
+        )
+        self.assertEqual(pending.retry_count, 1)
+        self.assertTrue(pending.failure_reason)
+
+    def test_pending_old_grant_retries_before_cutoff_after_metadata_recovers(self):
+        GranteeSyncState.objects.create(
+            grantee_code='2ASNS',
+            last_synced_at=_utc(2025, 1, 1),
+        )
+        PendingFCCImport.objects.create(
+            fcc_id='2ASNS-OLD1',
+            grantee_code='2ASNS',
+            grantee_name='Test Grantee Ltd',
+            grant_date=date(2020, 1, 15),
+            status=PendingFCCImport.Status.PENDING_METADATA,
+            failure_reason='empty_secondary_metadata',
+            retry_count=1,
+        )
+        recovered = dict(
+            NON_RADIO_META,
+            original_equipment_rows=[{
+                'lower_freq_mhz': '462.56',
+                'upper_freq_mhz': '462.71',
+            }],
+        )
+
+        messages, fetched = self._sync(meta=recovered)
+
+        self.assertIn('2ASNS-OLD1', fetched)
+        self.assertTrue(
+            PendingFCCImport.objects.filter(
+                fcc_id='2ASNS-OLD1',
+                status=PendingFCCImport.Status.IMPORTED,
+            ).exists(),
+        )
+        self.assertTrue(Radio.objects.filter(fcc_id='2ASNS-OLD1').exists())
+        self.assertFalse(
+            any('dated before the last sync' in message for message in messages)
+            and all('2ASNS-OLD1' not in message for message in messages),
+        )
 
     def test_non_radio_without_rule_parts_holds_stamp(self):
         meta = dict(NON_RADIO_META, rule_parts=[])
