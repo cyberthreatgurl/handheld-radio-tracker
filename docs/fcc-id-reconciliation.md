@@ -110,6 +110,8 @@ Bulk FCC sync defers OET/test document downloads by default:
 - `FCC_DEFER_DOCUMENT_DOWNLOADS=1` (default) keeps normal sync focused on FCC
   identity and technical metadata.
 - Opening a radio detail page queues one OET download pass for that radio.
+- A worker may claim a `queued` state; stale `queued`/`syncing` states older
+  than ten minutes are automatically recovered on the next detail view.
 - `not_checked`, `queued`, `syncing`, `complete`, `partial`,
   `rate_limited`, and `failed` states are stored on the radio.
 - A five-minute cooldown prevents repeated lazy retries after a 429.

@@ -2970,10 +2970,21 @@ def _download_oet_document_bytes_via_browser(url, referer_url=''):
 def sync_radio_oet_documents(radio, *, force_reload=False):
     """Fetch and download OET documents for one radio, with state tracking."""
     retry_after = radio.oet_documents_last_attempt_at
+    last_state_at = radio.oet_documents_last_attempt_at
     if (
         not force_reload
-        and radio.oet_sync_status in {'queued', 'syncing'}
+        and radio.oet_sync_status == 'syncing'
+        and (
+            last_state_at is None
+            or (timezone.now() - last_state_at).total_seconds() < 600
+        )
     ):
+        logger.info(
+            "FCC lazy OET sync skipped radio_id=%s fcc_id=%s "
+            "reason=already_syncing",
+            radio.pk,
+            radio.fcc_id,
+        )
         return 0
     if (
         not force_reload
@@ -2987,6 +2998,12 @@ def sync_radio_oet_documents(radio, *, force_reload=False):
         oet_sync_status='syncing',
         oet_documents_last_attempt_at=timezone.now(),
         oet_documents_failure_reason='',
+    )
+    logger.info(
+        "FCC lazy OET sync started radio_id=%s fcc_id=%s force_reload=%s",
+        radio.pk,
+        radio.fcc_id,
+        force_reload,
     )
     try:
         metadata = fetch_fcc_secondary_metadata(radio.fcc_id)
@@ -3008,6 +3025,16 @@ def sync_radio_oet_documents(radio, *, force_reload=False):
             oet_documents_downloaded_count=stored,
             oet_documents_last_success_at=timezone.now(),
             oet_documents_failure_reason='',
+        )
+        logger.info(
+            "FCC lazy OET sync complete radio_id=%s fcc_id=%s "
+            "status=%s discovered=%s stored=%s downloaded=%s",
+            radio.pk,
+            radio.fcc_id,
+            status,
+            discovered,
+            stored,
+            downloaded,
         )
         return downloaded
     except Exception as exc:

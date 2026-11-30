@@ -514,6 +514,29 @@ class LazyOetSyncTest(TestCase):
         self.assertEqual(radio.oet_documents_discovered_count, 2)
         sync_documents.assert_called_once()
 
+    @patch('radios.fcc_utils._sync_oet_documents_for_radio', return_value=0)
+    @patch(
+        'radios.fcc_utils.fetch_fcc_secondary_metadata',
+        return_value={'oet_documents': []},
+    )
+    def test_queued_state_is_claimed_by_worker(
+        self,
+        _fetch_metadata,
+        _sync_documents,
+    ):
+        radio = Radio.objects.create(
+            brand='Test',
+            model='Queued',
+            fcc_id='2AAAA-QUEUED',
+            oet_sync_status='queued',
+        )
+
+        fcc_utils.sync_radio_oet_documents(radio)
+
+        radio.refresh_from_db()
+        self.assertEqual(radio.oet_sync_status, 'complete')
+        self.assertIsNotNone(radio.oet_documents_last_attempt_at)
+
 
 class NormalizeRulePartTest(TestCase):
     """Regression: rule part normalization for ignored/key-fob matching."""

@@ -981,12 +981,34 @@ class RadioDetailView(DetailView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         radio = context.get('radio')
+        stale_oet_state = (
+            radio.oet_sync_status in {'queued', 'syncing'}
+            and (
+                radio.oet_documents_last_attempt_at is None
+                or (
+                    timezone.now()
+                    - radio.oet_documents_last_attempt_at
+                ).total_seconds() > 600
+            )
+        )
         if (
             radio.fcc_id
-            and radio.oet_sync_status == 'not_checked'
+            and (
+                radio.oet_sync_status == 'not_checked'
+                or stale_oet_state
+            )
         ):
             Radio.objects.filter(pk=radio.pk).update(
                 oet_sync_status='queued',
+                oet_documents_last_attempt_at=timezone.now(),
+            )
+            logger.info(
+                "FCC lazy OET sync queued radio_id=%s fcc_id=%s "
+                "previous_status=%s stale=%s",
+                radio.pk,
+                radio.fcc_id,
+                radio.oet_sync_status,
+                stale_oet_state,
             )
             threading.Thread(
                 target=self._lazy_sync_oet_documents,
@@ -994,6 +1016,7 @@ class RadioDetailView(DetailView):
                 daemon=True,
             ).start()
             radio.oet_sync_status = 'queued'
+            radio.oet_documents_last_attempt_at = timezone.now()
         fcc_id = (getattr(radio, 'fcc_id', None) or '').strip().upper()
         brand_match = (
             Brand.objects.filter(name__iexact=radio.brand)
