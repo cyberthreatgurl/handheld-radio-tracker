@@ -171,3 +171,12 @@ Do not overwrite the FCC ID or blindly delete either row:
 - A failed FCC page lookup is not treated as proof that exhibits do not exist.
 - Do not mark an issue resolved solely because the primary FCC grant exists;
   verify the OET artifact counts and Pending FCC Imports state.
+
+## Incremental grantee cutoff
+
+Grant-date cutoffs are optimizations, not proof that an FCC ID was handled.
+An old grant bypasses the cutoff when it is not represented by a radio,
+reconciliation match, or `PendingFCCImport` disposition. Once imported,
+filtered, or queued, its persisted state allows future incremental syncs to
+skip it. This prevents newly discovered historical IDs such as
+`2BN9AUV8000` from being hidden by an advanced grantee timestamp.

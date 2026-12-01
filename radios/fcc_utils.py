@@ -5676,23 +5676,42 @@ def _mark_pending_fcc_import(
     return pending
 
 
-def _resolve_pending_fcc_import(fcc_id, status, filter_reasons=''):
+def _resolve_pending_fcc_import(
+    fcc_id,
+    status,
+    filter_reasons='',
+    *,
+    grantee_code='',
+    grantee_name='',
+    grant_date=None,
+):
     pending = PendingFCCImport.objects.filter(fcc_id=fcc_id).first()
     if pending is None:
-        return
+        if not grantee_code:
+            return
+        pending = PendingFCCImport(
+            fcc_id=fcc_id,
+            grantee_code=grantee_code,
+            grantee_name=grantee_name,
+            grant_date=grant_date,
+            retry_count=0,
+        )
     pending.status = status
     pending.filter_reasons = filter_reasons
     pending.failure_reason = ''
     pending.resolved_at = timezone.now()
     pending.last_attempt_at = timezone.now()
-    pending.save(update_fields=[
-        'status',
-        'filter_reasons',
-        'failure_reason',
-        'resolved_at',
-        'last_attempt_at',
-        'updated_at',
-    ])
+    if pending.pk:
+        pending.save(update_fields=[
+            'status',
+            'filter_reasons',
+            'failure_reason',
+            'resolved_at',
+            'last_attempt_at',
+            'updated_at',
+        ])
+    else:
+        pending.save()
 
 
 def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_reload=False, honor_skip_lists=True, preserve_existing=False, full_history=False):
@@ -5901,6 +5920,12 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             status=PendingFCCImport.Status.PENDING_METADATA,
         ).values_list('fcc_id', flat=True)
     } if exact_grantee else set()
+    processed_fcc_ids = {
+        strip_fcc_id_hyphens(fcc_id)
+        for fcc_id in PendingFCCImport.objects.filter(
+            grantee_code=exact_grantee,
+        ).values_list('fcc_id', flat=True)
+    } if exact_grantee else set()
     attached_reports = 0
     synced_oet_docs = 0
     brand_cache = {}
@@ -5952,19 +5977,6 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             continue
 
         record_grant_date = _record_grant_date(res)
-        if (
-            grant_date_cutoff is not None
-            and record_grant_date is not None
-            and record_grant_date < grant_date_cutoff
-            and strip_fcc_id_hyphens(fcc_id) not in pending_retry_ids
-        ):
-            skipped_before_cutoff += 1
-            logger.debug(
-                "FCC sync skipped grant before cutoff query=%s fcc_id=%s grant_date=%s cutoff=%s",
-                fcc_id_query, fcc_id, record_grant_date, grant_date_cutoff,
-            )
-            continue
-
         raw_brand_name = (res.get("grantee", '') or '').strip()
         if not raw_brand_name:
             raw_brand_name = grantee_code
@@ -6027,6 +6039,49 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
             brand_val,
             product_code,
         )
+        record_is_untracked = (
+            not radios_with_fcc
+            and existing_radio is None
+            and strip_fcc_id_hyphens(fcc_id) not in processed_fcc_ids
+        )
+        if (
+            exact_grantee
+            and grant_date_cutoff is not None
+            and record_grant_date is not None
+            and record_grant_date < grant_date_cutoff
+            and record_is_untracked
+        ):
+            logger.info(
+                "FCC sync cutoff bypassed source=fcc_api query=%s "
+                "fcc_id=%s grantee_id=%s grant_date=%s cutoff=%s "
+                "reason=untracked_fcc_id",
+                fcc_id_query,
+                fcc_id,
+                grantee_code,
+                record_grant_date,
+                grant_date_cutoff,
+            )
+            cutoff_applies = False
+        else:
+            cutoff_applies = (
+                grant_date_cutoff is not None
+                and record_grant_date is not None
+                and record_grant_date < grant_date_cutoff
+            )
+        if (
+            cutoff_applies
+            and strip_fcc_id_hyphens(fcc_id) not in pending_retry_ids
+        ):
+            skipped_before_cutoff += 1
+            logger.info(
+                "FCC sync skipped tracked grant before cutoff query=%s "
+                "fcc_id=%s grant_date=%s cutoff=%s",
+                fcc_id_query,
+                fcc_id,
+                record_grant_date,
+                grant_date_cutoff,
+            )
+            continue
         if (
             existing_radio
             and not existing_radio.fcc_id
@@ -6451,6 +6506,9 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                         fcc_id,
                         PendingFCCImport.Status.FILTERED,
                         ','.join(key_fob_signals),
+                        grantee_code=grantee_code,
+                        grantee_name=res.get('grantee', ''),
+                        grant_date=record_grant_date,
                     )
                 messages.append(
                     f"Skipped {fcc_id}: key fob / remote / TPMS "
@@ -6474,6 +6532,9 @@ def fetch_and_sync_fcc_id(fcc_id_query, start_date=None, end_date=None, force_re
                     fcc_id,
                     PendingFCCImport.Status.FILTERED,
                     ','.join(frequency_decision.ignore_reasons),
+                    grantee_code=grantee_code,
+                    grantee_name=res.get('grantee', ''),
+                    grant_date=record_grant_date,
                 )
             # Missing ranges from a real FCC record are not definitive when
             # the source fetch may have been incomplete; keep it in the next
