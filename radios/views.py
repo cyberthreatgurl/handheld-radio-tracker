@@ -1070,6 +1070,12 @@ class RadioDetailView(DetailView):
                     # Persist so future page loads don't need to re-derive it
                     Radio.objects.filter(pk=radio.pk).update(oet_page_url=oet_url)
         context['oet_url'] = oet_url
+        context['fcc_reconciliation_conflict'] = (
+            FCCReconciliationCandidate.objects.filter(
+                radio=radio,
+                status=FCCReconciliationCandidate.Status.CONFLICT,
+            ).select_related('conflict_radio').first()
+        )
 
         # Gather lineage and relationship data
         manufacturer = radio.manufacturer

@@ -581,6 +581,39 @@ class LazyOetSyncTest(TestCase):
             ),
         )
 
+    def test_record_conflict_creates_merge_candidate(self):
+        owner = Radio.objects.create(
+            brand='Owner',
+            model='UV4R',
+            fcc_id='Y23DM-UV4R',
+        )
+        duplicate = Radio.objects.create(
+            brand='Iradio',
+            model='UV-4R',
+            fcc_id='',
+        )
+        document = RadioOETDocument.objects.create(
+            radio=owner,
+            fcc_id='Y23-DM-UV4R',
+            document_url=(
+                'https://apps.fcc.gov/eas/'
+                'GetApplicationAttachment.html?id=7718908'
+            ),
+            view_attachment='Manual',
+        )
+
+        candidate = fcc_utils._record_reconciliation_conflict(
+            duplicate,
+            document,
+            'Y23-DM-UV4R',
+        )
+
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate.conflict_radio, owner)
+        self.assertEqual(candidate.status, 'conflict')
+        duplicate.refresh_from_db()
+        self.assertEqual(duplicate.oet_sync_status, 'partial')
+
 
 class NormalizeRulePartTest(TestCase):
     """Regression: rule part normalization for ignored/key-fob matching."""

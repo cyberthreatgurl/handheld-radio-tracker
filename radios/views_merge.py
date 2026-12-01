@@ -1,7 +1,7 @@
 from django.shortcuts import render, redirect
 from django.contrib import messages
 from django.db import IntegrityError, transaction
-from .models import Brand, Radio
+from .models import Brand, FCCReconciliationCandidate, Radio
 from .forms_merge_fields import MergeRadiosFieldsForm
 from .accounts_decorators import staff_required
 from .fcc_id_utils import (
@@ -14,12 +14,28 @@ from .fcc_id_utils import (
 
 @staff_required
 def merge_radios(request):
+    if request.method == 'GET':
+        radio_ids = request.GET.getlist('radio_ids')
+        radios = Radio.objects.filter(pk__in=radio_ids)
+        if not radios or len(radio_ids) < 2:
+            messages.error(request, 'Select at least two radios to merge.')
+            return redirect('radio_list')
+        form = MergeRadiosFieldsForm(radios)
+        return render(
+            request,
+            'radios/merge_radios.html',
+            {'radios': radios, 'radio_ids': radio_ids, 'form': form},
+        )
     if request.method == 'POST':
         radio_ids = request.POST.getlist('radio_ids')
         radios = Radio.objects.filter(pk__in=radio_ids)
         if not radios:
             messages.error(request, 'No radios selected for merge.')
-            return redirect('radio_list')
+            FCCReconciliationCandidate.objects.filter(
+                conflict_radio__in=radio_ids,
+                radio__in=radio_ids,
+            ).update(status=FCCReconciliationCandidate.Status.APPLIED)
+            return redirect('radio_detail', pk=keep.pk)
         if 'confirm' in request.POST:
             form = MergeRadiosFieldsForm(radios, request.POST)
             if form.is_valid():

@@ -3487,13 +3487,51 @@ def _document_url_conflicts(document_url, fcc_id):
     target_key = strip_fcc_id_hyphens(fcc_id)
     if not target_key:
         return True
-    return RadioOETDocument.objects.filter(
+    conflict = RadioOETDocument.objects.filter(
         document_url__iexact=document_url,
     ).annotate(
         _fcc_stripped=fcc_id_stripped_expression('fcc_id'),
     ).exclude(
         _fcc_stripped__iexact=target_key,
-    ).exists()
+    ).first()
+    return conflict
+
+
+def _record_reconciliation_conflict(radio, conflicting_document, fcc_id):
+    from radios.models import FCCReconciliationCandidate
+
+    owner = (
+        getattr(conflicting_document, 'radio', None)
+        if conflicting_document is not True
+        else None
+    )
+    if owner is None or owner.pk == radio.pk:
+        return None
+    candidate, _ = FCCReconciliationCandidate.objects.update_or_create(
+        radio=radio,
+        fcc_id=fcc_id,
+        defaults={
+            'conflict_radio': owner,
+            'grantee_code': split_fcc_id(fcc_id)[0],
+            'product_code': split_fcc_id(fcc_id)[1],
+            'match_type': 'existing_fcc_id_variant',
+            'confidence': 'HIGH',
+            'reason': (
+                f"Canonical FCC ID is already represented by radio "
+                f"{owner.id} ({owner.brand} {owner.model}). Review and merge "
+                f"the duplicate records before document synchronization."
+            ),
+            'status': FCCReconciliationCandidate.Status.CONFLICT,
+        },
+    )
+    Radio.objects.filter(pk=radio.pk).update(
+        oet_sync_status='partial',
+        oet_documents_failure_reason=(
+            f"Duplicate FCC record requires reconciliation with radio "
+            f"{owner.id}."
+        ),
+    )
+    return candidate
 
 
 def _dedupe_oet_documents(documents):
@@ -3621,7 +3659,13 @@ def _sync_oet_documents_for_radio(radio, fcc_id, secondary_metadata, force_reloa
         if not view_attachment and not document_url:
             continue
 
-        if _document_url_conflicts(document_url, fcc_id):
+        conflicting_document = _document_url_conflicts(document_url, fcc_id)
+        if conflicting_document:
+            _record_reconciliation_conflict(
+                radio,
+                conflicting_document,
+                fcc_id,
+            )
             logger.warning(
                 'FCC OET sync skipped cross-fcc document radio_id=%s '
                 'fcc_id=%s document_url=%s view_attachment=%s — URL already '

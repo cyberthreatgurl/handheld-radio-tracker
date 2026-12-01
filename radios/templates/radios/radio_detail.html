@@ -30,6 +30,12 @@
                 {% elif radio.oet_sync_status == 'partial' %}
                 <span class="inline-flex items-center px-3 py-2 text-xs rounded bg-amber-50 text-amber-700">FCC documents partially synchronized; a later retry is queued</span>
                 {% endif %}
+                {% if fcc_reconciliation_conflict and fcc_reconciliation_conflict.conflict_radio_id %}
+                <a href="{% url 'merge_radios' %}?radio_ids={{ radio.pk }}&radio_ids={{ fcc_reconciliation_conflict.conflict_radio_id }}"
+                   class="inline-flex items-center px-3 py-2 text-xs rounded bg-red-600 text-white font-medium hover:bg-red-700">
+                    Review duplicate FCC records
+                </a>
+                {% endif %}
                 <form action="{% url 'sync_radio_fcc' radio.pk %}" method="post" class="inline">
                     {% csrf_token %}
                     <div class="inline-flex items-center gap-2">
