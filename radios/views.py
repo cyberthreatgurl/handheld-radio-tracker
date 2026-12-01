@@ -234,6 +234,11 @@ def _run_sync_fcc(fcc_id):
     os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
     close_old_connections()
     try:
+        radio = Radio.objects.get(pk=radio_id)
+        sync_radio_oet_documents(radio)
+    finally:
+        close_old_connections()
+    try:
         added, updated, _processing_msgs = fetch_and_sync_fcc_id(
             fcc_id, honor_skip_lists=False,
         )
@@ -993,11 +998,22 @@ class RadioDetailView(DetailView):
                 ).total_seconds() > 600
             )
         )
+        retryable_partial = (
+            radio.oet_sync_status in {'partial', 'rate_limited'}
+            and (
+                radio.oet_documents_last_attempt_at is None
+                or (
+                    timezone.now()
+                    - radio.oet_documents_last_attempt_at
+                ).total_seconds() > 300
+            )
+        )
         if (
             radio.fcc_id
             and (
                 radio.oet_sync_status == 'not_checked'
                 or stale_oet_state
+                or retryable_partial
             )
         ):
             Radio.objects.filter(pk=radio.pk).update(
@@ -1102,11 +1118,25 @@ class RadioDetailView(DetailView):
 
         os.environ.setdefault('DJANGO_ALLOW_ASYNC_UNSAFE', 'true')
         close_old_connections()
-        try:
-            radio = Radio.objects.get(pk=radio_id)
-            sync_radio_oet_documents(radio)
-        finally:
-            close_old_connections()
+
+
+@staff_required
+def radio_oet_sync_status_view(request, pk):
+    radio = get_object_or_404(Radio, pk=pk)
+    return JsonResponse({
+        'status': radio.oet_sync_status,
+        'discovered': radio.oet_documents_discovered_count,
+        'downloaded': radio.oet_documents_downloaded_count,
+        'last_attempt_at': (
+            radio.oet_documents_last_attempt_at.isoformat()
+            if radio.oet_documents_last_attempt_at else None
+        ),
+        'last_success_at': (
+            radio.oet_documents_last_success_at.isoformat()
+            if radio.oet_documents_last_success_at else None
+        ),
+        'failure_reason': radio.oet_documents_failure_reason,
+    })
 
 
 class RadioCreateView(StaffRequiredMixin, CreateView):

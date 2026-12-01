@@ -27,6 +27,7 @@ urlpatterns = [
     path('radios/', views.RadioListView.as_view(), name='radio_list'),
     path('radios/add/', views.RadioCreateView.as_view(), name='radio_add'),
     path('radios/<int:pk>/', views.RadioDetailView.as_view(), name='radio_detail'),
+    path('radios/<int:pk>/oet-sync-status/', views.radio_oet_sync_status_view, name='radio_oet_sync_status'),
     path(
         'radios/<int:radio_pk>/images/<int:pk>/delete/',
         views.radio_image_delete,

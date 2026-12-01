@@ -29,7 +29,7 @@ from ..fcc_utils import (
     _fcc_request_with_retry,
     fetch_and_sync_fcc_id,
 )
-from ..models import Brand, Radio
+from ..models import Brand, Radio, RadioOETDocument
 
 # Import the module directly to test env-dependent functions
 from .. import fcc_utils
@@ -562,6 +562,24 @@ class LazyOetSyncTest(TestCase):
 
         self.assertEqual(len(deduped), 2)
         self.assertEqual(deduped[0]['exhibit_type'], 'Test Report')
+
+    def test_same_fcc_id_with_different_hyphenation_is_not_a_conflict(self):
+        RadioOETDocument.objects.create(
+            fcc_id='Y23-DM-UV4R',
+            document_url=(
+                'https://apps.fcc.gov/eas/'
+                'GetApplicationAttachment.html?id=7718908'
+            ),
+            view_attachment='Scanning Receiver Declaration Letter',
+        )
+
+        self.assertFalse(
+            fcc_utils._document_url_conflicts(
+                'https://apps.fcc.gov/eas/'
+                'GetApplicationAttachment.html?id=7718908',
+                'Y23DM-UV4R',
+            ),
+        )
 
 
 class NormalizeRulePartTest(TestCase):

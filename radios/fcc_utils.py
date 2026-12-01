@@ -28,6 +28,7 @@ from radios.models import (
 )
 from radios.fcc_id_utils import (
     canonical_fcc_id,
+    fcc_id_stripped_expression,
     normalize_fcc_id_for_lookup,
     split_fcc_id,
     strip_fcc_id_hyphens,
@@ -3483,12 +3484,16 @@ def _document_url_conflicts(document_url, fcc_id):
     """
     if not document_url:
         return False
-    return (
-        RadioOETDocument.objects
-        .filter(document_url__iexact=document_url)
-        .exclude(fcc_id__iexact=fcc_id)
-        .exists()
-    )
+    target_key = strip_fcc_id_hyphens(fcc_id)
+    if not target_key:
+        return True
+    return RadioOETDocument.objects.filter(
+        document_url__iexact=document_url,
+    ).annotate(
+        _fcc_stripped=fcc_id_stripped_expression('fcc_id'),
+    ).exclude(
+        _fcc_stripped__iexact=target_key,
+    ).exists()
 
 
 def _dedupe_oet_documents(documents):

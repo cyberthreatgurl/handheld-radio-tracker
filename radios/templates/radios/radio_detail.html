@@ -22,11 +22,13 @@
             <div class="flex flex-wrap gap-2 mt-3">
                 {% if radio.fcc_id %}
                 {% if radio.oet_sync_status == 'queued' or radio.oet_sync_status == 'syncing' %}
-                <span class="inline-flex items-center px-3 py-2 text-xs rounded bg-amber-50 text-amber-700">FCC documents syncing…</span>
+                <span id="oet-sync-badge" data-status-url="{% url 'radio_oet_sync_status' radio.pk %}" class="inline-flex items-center px-3 py-2 text-xs rounded bg-amber-50 text-amber-700">FCC documents syncing…</span>
                 {% elif radio.oet_sync_status == 'rate_limited' %}
                 <span class="inline-flex items-center px-3 py-2 text-xs rounded bg-red-50 text-red-700">FCC document sync rate-limited; retry later</span>
                 {% elif radio.oet_sync_status == 'failed' %}
                 <span class="inline-flex items-center px-3 py-2 text-xs rounded bg-red-50 text-red-700">FCC document sync failed; force reload to retry</span>
+                {% elif radio.oet_sync_status == 'partial' %}
+                <span class="inline-flex items-center px-3 py-2 text-xs rounded bg-amber-50 text-amber-700">FCC documents partially synchronized; a later retry is queued</span>
                 {% endif %}
                 <form action="{% url 'sync_radio_fcc' radio.pk %}" method="post" class="inline">
                     {% csrf_token %}
@@ -732,4 +734,35 @@
         {% include 'radios/accounts/_radio_comments.html' %}
     </div>
 </div>
+<script>
+(function() {
+    var badge = document.getElementById('oet-sync-badge');
+    if (!badge) return;
+    var terminal = false;
+    function poll() {
+        if (terminal) return;
+        fetch(badge.dataset.statusUrl, {cache: 'no-store'})
+            .then(function(response) { return response.ok ? response.json() : null; })
+            .then(function(data) {
+                if (!data) return;
+                if (data.status === 'complete') {
+                    terminal = true;
+                    badge.textContent = 'FCC documents synchronized (' + data.downloaded + ')';
+                    badge.className = 'inline-flex items-center px-3 py-2 text-xs rounded bg-green-50 text-green-700';
+                    setTimeout(function() { window.location.reload(); }, 1500);
+                } else if (data.status === 'failed' || data.status === 'rate_limited' || data.status === 'partial') {
+                    terminal = true;
+                    badge.textContent = data.status === 'partial'
+                        ? 'FCC documents partially synchronized'
+                        : 'FCC document sync ' + data.status.replace('_', ' ');
+                    badge.className = 'inline-flex items-center px-3 py-2 text-xs rounded bg-red-50 text-red-700';
+                } else {
+                    setTimeout(poll, 5000);
+                }
+            })
+            .catch(function() { setTimeout(poll, 10000); });
+    }
+    setTimeout(poll, 1000);
+})();
+</script>
 {% endblock %}

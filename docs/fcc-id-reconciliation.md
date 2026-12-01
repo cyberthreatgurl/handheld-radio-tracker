@@ -35,6 +35,8 @@ The updated sync separates these two concerns:
    through the browser session after HTTP blocking and counts recovered
    document work as an update. A prior GenericSearch browser timeout no longer
    suppresses a bounded retry of a known exhibit URL.
+3. Attachment ownership conflicts compare canonical FCC IDs. Hyphen variants
+   such as `Y23-DM-UV4R` and `Y23DM-UV4R` are treated as the same grant.
 
 An FCC outage may therefore yield recovered documents while technical metadata
 remains pending. Re-run the sync later to finish metadata.
@@ -115,6 +117,8 @@ Bulk FCC sync defers OET/test document downloads by default:
 - `not_checked`, `queued`, `syncing`, `complete`, `partial`,
   `rate_limited`, and `failed` states are stored on the radio.
 - A five-minute cooldown prevents repeated lazy retries after a 429.
+- Partial document syncs are retried after five minutes, while radio detail
+  pages poll terminal worker state instead of leaving a stale syncing badge.
 - The document worker explicitly enables synchronous ORM access because
   Playwright establishes an async context; without this, document discovery
   can succeed and the following Django queries fail with

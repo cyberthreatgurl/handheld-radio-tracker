@@ -218,3 +218,21 @@ class MaintenanceFccLookupTest(TestCase):
         radio.refresh_from_db()
         self.assertEqual(radio.oet_sync_status, 'queued')
         thread.assert_called_once()
+
+    def test_oet_status_endpoint_returns_current_worker_state(self):
+        radio = Radio.objects.create(
+            brand='Tidradio',
+            model='TD-H8',
+            fcc_id='2AWL3-TDH8',
+            oet_sync_status='partial',
+            oet_documents_discovered_count=12,
+            oet_documents_downloaded_count=0,
+        )
+
+        response = self.client.get(
+            reverse('radio_oet_sync_status', args=[radio.id]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['status'], 'partial')
+        self.assertEqual(response.json()['discovered'], 12)
